@@ -13,8 +13,8 @@ jobs:
       matrix:
         node: [20, 22]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -24,20 +24,21 @@ jobs:
   docker:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: docker build -t cosmic-dashboard .
 
   server-patch:
     name: server patch applies and Cosmic builds
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v5
+      - run: git clone --depth 1 https://github.com/P0nk/Cosmic.git cosmic
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
           cache: maven
-      - run: git clone --depth 1 https://github.com/P0nk/Cosmic.git cosmic
+          cache-dependency-path: cosmic/pom.xml
       - run: git -C cosmic apply "$GITHUB_WORKSPACE/server-patch/cosmic-admin-api.patch"
       - name: Build Cosmic with the patch
         run: mvn -B -q -f cosmic/pom.xml -Dmaven.test.skip package
