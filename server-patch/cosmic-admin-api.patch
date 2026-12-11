@@ -1,0 +1,2618 @@
+diff --git a/src/main/java/net/server/Server.java b/src/main/java/net/server/Server.java
+index 6c61e5ce2..d20c6440c 100644
+--- a/src/main/java/net/server/Server.java
++++ b/src/main/java/net/server/Server.java
+@@ -938,6 +938,7 @@ public class Server {
+         log.info("Listening on port 8484");
+ 
+         online = true;
++        net.server.admin.AdminApiServer.startIfConfigured();
+         Duration initDuration = Duration.between(beforeInit, Instant.now());
+         log.info("Cosmic is now online after {} ms.", initDuration.toMillis());
+ 
+@@ -1159,6 +1160,26 @@ public class Server {
+         }
+     }
+ 
++    /**
++     * Drops a cached guild so the next member login reloads it from the database.
++     * Used by the admin API after editing a guild directly in the DB. Refuses while a member is online.
++     */
++    public boolean unloadGuild(int gid) {
++        synchronized (guilds) {
++            Guild g = guilds.get(gid);
++            if (g == null) {
++                return true;
++            }
++            for (GuildCharacter m : g.getMembers()) {
++                if (m.isOnline()) {
++                    return false;
++                }
++            }
++            guilds.remove(gid);
++            return true;
++        }
++    }
++
+     public void setGuildMemberOnline(Character mc, boolean bOnline, int channel) {
+         Guild g = getGuild(mc.getGuildId(), mc.getWorld(), mc);
+         g.setOnline(mc.getId(), bOnline, channel);
+diff --git a/src/main/java/net/server/admin/AdminApiServer.java b/src/main/java/net/server/admin/AdminApiServer.java
+new file mode 100644
+index 000000000..e24acd7f0
+--- /dev/null
++++ b/src/main/java/net/server/admin/AdminApiServer.java
+@@ -0,0 +1,679 @@
++package net.server.admin;
++
++import client.Character;
++import client.Client;
++import client.command.CommandsExecutor;
++import com.sun.net.httpserver.HttpExchange;
++import com.sun.net.httpserver.HttpServer;
++import constants.game.GameConstants;
++import net.server.Server;
++import net.server.bots.BotConfig;
++import net.server.bots.BotManager;
++import net.server.channel.Channel;
++import net.server.guild.Guild;
++import net.server.guild.GuildCharacter;
++import net.server.world.World;
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++import server.TimerManager;
++import server.life.MonsterInformationProvider;
++import server.maps.MapleMap;
++import tools.PacketCreator;
++import tools.Pair;
++
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.lang.management.ManagementFactory;
++import java.net.InetSocketAddress;
++import java.net.URLDecoder;
++import java.nio.charset.StandardCharsets;
++import java.security.MessageDigest;
++import java.util.ArrayList;
++import java.util.Collection;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.Executors;
++import java.util.concurrent.ScheduledFuture;
++
++/**
++ * Small HTTP admin API used by the web dashboard.
++ * <p>
++ * Disabled unless the ADMIN_API_TOKEN environment variable is set. Every request must carry the token
++ * in the "X-Admin-Token" header. POST bodies are application/x-www-form-urlencoded; responses are JSON.
++ * <p>
++ * Environment:
++ * ADMIN_API_TOKEN  shared secret (required to enable)
++ * ADMIN_API_PORT   listen port (default 8585)
++ * ADMIN_API_BIND   bind address (default 127.0.0.1; use 0.0.0.0 inside docker and do NOT publish the port)
++ */
++public final class AdminApiServer {
++    private static final Logger log = LoggerFactory.getLogger(AdminApiServer.class);
++    private static HttpServer http;
++    private static volatile ScheduledFuture<?> pendingShutdown;
++    private static volatile long pendingShutdownAt;
++
++    private AdminApiServer() {
++    }
++
++    public static synchronized void startIfConfigured() {
++        String token = System.getenv("ADMIN_API_TOKEN");
++        if (token == null || token.isBlank()) {
++            log.info("Admin API disabled (ADMIN_API_TOKEN not set)");
++            return;
++        }
++        if (http != null) {
++            return; // already running (e.g. after an in-process restart)
++        }
++        int port = parseInt(System.getenv("ADMIN_API_PORT"), 8585);
++        String bind = System.getenv("ADMIN_API_BIND");
++        if (bind == null || bind.isBlank()) {
++            bind = "127.0.0.1";
++        }
++        byte[] tokenBytes = token.getBytes(StandardCharsets.UTF_8);
++        try {
++            http = HttpServer.create(new InetSocketAddress(bind, port), 0);
++            http.setExecutor(Executors.newFixedThreadPool(2, r -> {
++                Thread t = new Thread(r, "admin-api");
++                t.setDaemon(true);
++                return t;
++            }));
++            http.createContext("/", ex -> handle(ex, tokenBytes));
++            http.start();
++            log.info("Admin API listening on {}:{}", bind, port);
++        } catch (IOException e) {
++            log.error("Failed to start admin API", e);
++        }
++    }
++
++    // ---------------------------------------------------------------- routing
++
++    private static void handle(HttpExchange ex, byte[] token) throws IOException {
++        try {
++            String given = ex.getRequestHeaders().getFirst("X-Admin-Token");
++            if (given == null || !MessageDigest.isEqual(token, given.getBytes(StandardCharsets.UTF_8))) {
++                send(ex, 401, err("unauthorized"));
++                return;
++            }
++            String path = ex.getRequestURI().getPath();
++            String method = ex.getRequestMethod();
++            Map<String, String> p = new HashMap<>(parseForm(ex.getRequestURI().getRawQuery()));
++            String rawBody = "";
++            if ("POST".equals(method)) {
++                try (InputStream in = ex.getRequestBody()) {
++                    rawBody = new String(in.readNBytes(8 * 1024 * 1024), StandardCharsets.UTF_8);
++                }
++                String ctype = ex.getRequestHeaders().getFirst("Content-Type");
++                if (ctype == null || !ctype.startsWith("application/json")) {
++                    p.putAll(parseForm(rawBody));
++                }
++            }
++            Server server = Server.getInstance();
++            if (!server.isOnline() && !path.equals("/api/ping")) {
++                send(ex, 503, err("server is starting up"));
++                return;
++            }
++            String body = switch (method + " " + path) {
++                case "GET /api/ping" -> "{\"ok\":true,\"online\":" + server.isOnline() + "}";
++                case "GET /api/status" -> status(server);
++                case "GET /api/players" -> players(server);
++                case "POST /api/motd" -> motd(server, p);
++                case "POST /api/notice" -> notice(server, p);
++                case "POST /api/kick" -> kick(server, p);
++                case "POST /api/ban" -> ban(server, p);
++                case "POST /api/saveall" -> saveAll(server);
++                case "POST /api/rates" -> rates(server, p);
++                case "POST /api/flag" -> flag(server, p);
++                case "POST /api/reload/drops" -> {
++                    MonsterInformationProvider.getInstance().clearDrops();
++                    yield ok();
++                }
++                case "POST /api/shutdown" -> scheduleShutdown(server, p);
++                case "POST /api/shutdown/cancel" -> cancelShutdown(server);
++                case "GET /api/commands" -> commands();
++                case "POST /api/warp" -> warp(server, p);
++                case "GET /api/bots" -> toJson(BotManager.getInstance().status());
++                case "POST /api/bots/config" -> {
++                    BotManager.getInstance().apply(BotConfig.fromJson(rawBody));
++                    yield toJson(BotManager.getInstance().status());
++                }
++                case "POST /api/bots/stop" -> {
++                    BotManager.getInstance().stop();
++                    yield ok();
++                }
++                case "POST /api/bots/respawn" -> {
++                    BotManager.getInstance().respawnAll();
++                    yield ok();
++                }
++                case "POST /api/gmlevel" -> gmLevel(server, p);
++                case "GET /api/guild" -> guildStatus(server, p);
++                case "POST /api/guild/unload" -> guildUnload(server, p);
++                default -> null;
++            };
++            if (body == null) {
++                send(ex, 404, err("not found"));
++            } else {
++                send(ex, 200, body);
++            }
++        } catch (IllegalArgumentException e) {
++            send(ex, 400, err(e.getMessage()));
++        } catch (Exception e) {
++            log.error("Admin API error", e);
++            send(ex, 500, err(e.getClass().getSimpleName() + ": " + e.getMessage()));
++        } finally {
++            ex.close();
++        }
++    }
++
++    // ---------------------------------------------------------------- endpoints
++
++    private static String status(Server server) {
++        Runtime rt = Runtime.getRuntime();
++        Json j = new Json().obj()
++                .kv("online", server.isOnline())
++                .kv("uptimeMs", System.currentTimeMillis() - Server.uptime)
++                .kv("startedAt", Server.uptime)
++                .kv("memUsed", rt.totalMemory() - rt.freeMemory())
++                .kv("memMax", rt.maxMemory())
++                .kv("threads", ManagementFactory.getThreadMXBean().getThreadCount())
++                .kv("shutdownAt", pendingShutdown != null && !pendingShutdown.isDone() ? pendingShutdownAt : 0)
++                .key("worlds").arr();
++        for (World w : server.getWorlds()) {
++            int wid = w.getId();
++            List<Channel> chs = w.getChannels();
++            j.obj().kv("id", wid)
++                    .kv("name", wid < GameConstants.WORLD_NAMES.length ? GameConstants.WORLD_NAMES[wid] : "World " + wid)
++                    .kv("flag", w.getFlag())
++                    .kv("eventMessage", w.getEventMessage())
++                    .kv("serverMessage", chs.isEmpty() ? "" : chs.get(0).getServerMessage())
++                    .kv("expRate", w.getExpRate())
++                    .kv("mesoRate", w.getMesoRate())
++                    .kv("dropRate", w.getDropRate())
++                    .kv("bossDropRate", w.getBossDropRate())
++                    .kv("questRate", w.getQuestRate())
++                    .kv("players", w.getPlayerStorage().getSize())
++                    .key("channels").arr();
++            for (Channel ch : chs) {
++                j.obj().kv("id", ch.getId()).kv("players", ch.getPlayerStorage().getSize()).end();
++            }
++            j.end().end();
++        }
++        return j.end().end().toString();
++    }
++
++    private static String players(Server server) {
++        Json j = new Json().arr();
++        for (World w : server.getWorlds()) {
++            for (Character chr : w.getPlayerStorage().getAllCharacters()) {
++                Client c = chr.getClient();
++                MapleMap map = chr.getMap();
++                j.obj().kv("id", chr.getId())
++                        .kv("accountId", chr.getAccountID())
++                        .kv("name", chr.getName())
++                        .kv("level", chr.getLevel())
++                        .kv("job", chr.getJob().getId())
++                        .kv("world", w.getId())
++                        .kv("channel", c != null ? c.getChannel() : 0)
++                        .kv("mapId", chr.getMapId())
++                        .kv("mapName", map != null ? safe(map.getMapName()) : "")
++                        .kv("gm", chr.gmLevel())
++                        .kv("hidden", chr.isHidden())
++                        .kv("meso", chr.getMeso())
++                        .kv("fame", chr.getFame())
++                        .kv("guildId", chr.getGuildId())
++                        .end();
++            }
++        }
++        return j.end().toString();
++    }
++
++    private static String motd(Server server, Map<String, String> p) {
++        String msg = require(p, "message");
++        for (World w : targetWorlds(server, p)) {
++            w.setServerMessage(msg);
++        }
++        return ok();
++    }
++
++    private static String notice(Server server, Map<String, String> p) {
++        String msg = require(p, "message");
++        // 0 = [Notice] chat, 1 = popup box, 5 = pink chat, 6 = blue chat
++        int type = parseInt(p.get("type"), 6);
++        if (type != 0 && type != 1 && type != 5 && type != 6) {
++            throw new IllegalArgumentException("unsupported notice type");
++        }
++        for (World w : targetWorlds(server, p)) {
++            server.broadcastMessage(w.getId(), PacketCreator.serverNotice(type, msg));
++        }
++        return ok();
++    }
++
++    private static String kick(Server server, Map<String, String> p) {
++        Character chr = findOnline(server, require(p, "name"));
++        if (chr == null) {
++            throw new IllegalArgumentException("player is not online");
++        }
++        chr.getClient().disconnect(false, false);
++        return ok();
++    }
++
++    private static String ban(Server server, Map<String, String> p) {
++        String name = require(p, "name");
++        String reason = p.getOrDefault("reason", "Banned from dashboard");
++        Character chr = findOnline(server, name);
++        if (chr != null) {
++            chr.ban(reason);
++            final Character target = chr;
++            target.yellowMessage("You have been banned. Reason: " + reason);
++            TimerManager.getInstance().schedule(() -> target.getClient().disconnect(false, false), 3000);
++            return "{\"ok\":true,\"wasOnline\":true}";
++        }
++        if (!Character.ban(name, reason, false)) {
++            throw new IllegalArgumentException("character not found");
++        }
++        return "{\"ok\":true,\"wasOnline\":false}";
++    }
++
++    private static String saveAll(Server server) {
++        int n = 0;
++        for (World w : server.getWorlds()) {
++            for (Character chr : w.getPlayerStorage().getAllCharacters()) {
++                chr.saveCharToDB();
++                n++;
++            }
++        }
++        return "{\"ok\":true,\"saved\":" + n + "}";
++    }
++
++    private static String rates(Server server, Map<String, String> p) {
++        boolean announce = "1".equals(p.get("announce")) || "true".equals(p.get("announce"));
++        for (World w : targetWorlds(server, p)) {
++            List<String> changed = new ArrayList<>();
++            if (p.containsKey("exp")) {
++                w.setExpRate(Math.max(1, parseInt(p.get("exp"), w.getExpRate())));
++                changed.add("EXP " + w.getExpRate() + "x");
++            }
++            if (p.containsKey("meso")) {
++                w.setMesoRate(Math.max(1, parseInt(p.get("meso"), w.getMesoRate())));
++                changed.add("Meso " + w.getMesoRate() + "x");
++            }
++            if (p.containsKey("drop")) {
++                w.setDropRate(Math.max(1, parseInt(p.get("drop"), w.getDropRate())));
++                changed.add("Drop " + w.getDropRate() + "x");
++            }
++            if (p.containsKey("bossDrop")) {
++                w.setBossDropRate(Math.max(1, parseInt(p.get("bossDrop"), w.getBossDropRate())));
++                changed.add("Boss drop " + w.getBossDropRate() + "x");
++            }
++            if (p.containsKey("quest")) {
++                w.setQuestRate(Math.max(1, parseInt(p.get("quest"), w.getQuestRate())));
++                changed.add("Quest " + w.getQuestRate() + "x");
++            }
++            if (announce && !changed.isEmpty()) {
++                w.broadcastPacket(PacketCreator.serverNotice(6, "[Rates] " + String.join(", ", changed)));
++            }
++        }
++        return ok();
++    }
++
++    private static String flag(Server server, Map<String, String> p) {
++        int f = parseInt(require(p, "flag"), 0);
++        if (f < 0 || f > 3) {
++            throw new IllegalArgumentException("flag must be 0-3");
++        }
++        for (World w : targetWorlds(server, p)) {
++            w.setFlag((byte) f);
++        }
++        return ok();
++    }
++
++    private static synchronized String scheduleShutdown(Server server, Map<String, String> p) {
++        int minutes = Math.max(0, parseInt(p.get("minutes"), 5));
++        if (pendingShutdown != null && !pendingShutdown.isDone()) {
++            throw new IllegalArgumentException("a shutdown is already scheduled");
++        }
++        long delay = minutes == 0 ? 1 : minutes * 60_000L;
++        String reason = p.getOrDefault("message", "").trim();
++        if (minutes > 0) {
++            String msg = "The server will restart in " + minutes + " minute" + (minutes == 1 ? "" : "s")
++                    + (reason.isEmpty() ? "" : " (" + reason + ")") + ". Please log out safely.";
++            for (World w : server.getWorlds()) {
++                server.broadcastMessage(w.getId(), PacketCreator.serverNotice(1, msg));
++            }
++            if (minutes > 1) {
++                TimerManager.getInstance().schedule(() -> {
++                    for (World w : Server.getInstance().getWorlds()) {
++                        Server.getInstance().broadcastMessage(w.getId(),
++                                PacketCreator.serverNotice(6, "[Maintenance] Server restarting in 1 minute!"));
++                    }
++                }, delay - 60_000L);
++            }
++        }
++        pendingShutdownAt = System.currentTimeMillis() + delay;
++        pendingShutdown = TimerManager.getInstance().schedule(() -> {
++            saveAll(Server.getInstance());
++            Server.getInstance().shutdown(false).run();
++        }, delay);
++        return "{\"ok\":true,\"at\":" + pendingShutdownAt + "}";
++    }
++
++    private static synchronized String cancelShutdown(Server server) {
++        if (pendingShutdown == null || pendingShutdown.isDone()) {
++            throw new IllegalArgumentException("no shutdown scheduled");
++        }
++        pendingShutdown.cancel(false);
++        pendingShutdown = null;
++        pendingShutdownAt = 0;
++        for (World w : server.getWorlds()) {
++            server.broadcastMessage(w.getId(), PacketCreator.serverNotice(6, "[Maintenance] The scheduled restart was cancelled."));
++        }
++        return ok();
++    }
++
++    private static String commands() {
++        Json j = new Json().arr();
++        List<Pair<List<String>, List<String>>> levels = CommandsExecutor.getInstance().getGmCommands();
++        for (int lv = 0; lv < levels.size(); lv++) {
++            Pair<List<String>, List<String>> names = levels.get(lv);
++            j.obj().kv("level", lv).key("commands").arr();
++            for (int i = 0; i < names.getLeft().size(); i++) {
++                String desc = i < names.getRight().size() ? names.getRight().get(i) : "";
++                j.obj().kv("name", names.getLeft().get(i)).kv("desc", desc == null ? "" : desc).end();
++            }
++            j.end().end();
++        }
++        return j.end().toString();
++    }
++
++    private static String gmLevel(Server server, Map<String, String> p) {
++        int level = parseInt(require(p, "level"), 0);
++        if (level < 0 || level > 6) {
++            throw new IllegalArgumentException("GM level must be 0-6");
++        }
++        Character chr = findOnline(server, require(p, "name"));
++        if (chr == null) {
++            return "{\"ok\":true,\"online\":false}";
++        }
++        chr.setGMLevel(level);
++        chr.getClient().setGMLevel(level);
++        chr.dropMessage(level > 0
++                ? "You are now a level " + level + " GM. See @commands for a list of available commands."
++                : "Your GM privileges have been removed.");
++        return "{\"ok\":true,\"online\":true}";
++    }
++
++    private static String warp(Server server, Map<String, String> p) {
++        int mapId = parseInt(require(p, "map"), 0);
++        Character chr = findOnline(server, require(p, "name"));
++        if (chr == null) {
++            return "{\"ok\":true,\"online\":false}";
++        }
++        if (!chr.isLoggedinWorld() || chr.getClient().getChannelServer() == null) {
++            throw new IllegalArgumentException(chr.getName() + " is changing channels or in the Cash Shop; try again in a moment");
++        }
++        if (!chr.isAlive()) {
++            throw new IllegalArgumentException(chr.getName() + " is dead; they need to respawn first");
++        }
++        MapleMap target;
++        try {
++            target = chr.getClient().getChannelServer().getMapFactory().getMap(mapId);
++        } catch (Exception e) {
++            target = null;
++        }
++        if (target == null) {
++            throw new IllegalArgumentException("map " + mapId + " could not be loaded");
++        }
++        chr.saveLocationOnWarp();
++        chr.changeMap(target, target.getRandomPlayerSpawnpoint());
++        if (p.containsKey("message") && !p.get("message").isBlank()) {
++            chr.dropMessage(5, p.get("message"));
++        }
++        return new Json().obj().kv("ok", true).kv("online", true).kv("mapId", chr.getMapId()).end().toString();
++    }
++
++    private static String guildStatus(Server server, Map<String, String> p) {
++        int gid = parseInt(require(p, "id"), 0);
++        Guild g = server.getGuild(gid);
++        Json j = new Json().obj().kv("ok", true).kv("loaded", g != null).key("online").arr();
++        if (g != null) {
++            for (GuildCharacter m : g.getMembers()) {
++                if (m.isOnline()) {
++                    j.obj().kv("id", m.getId()).kv("name", m.getName()).end();
++                }
++            }
++        }
++        return j.end().end().toString();
++    }
++
++    private static String guildUnload(Server server, Map<String, String> p) {
++        int gid = parseInt(require(p, "id"), 0);
++        if (!server.unloadGuild(gid)) {
++            throw new IllegalArgumentException("a member of this guild is online");
++        }
++        return ok();
++    }
++
++    // ---------------------------------------------------------------- helpers
++
++    private static List<World> targetWorlds(Server server, Map<String, String> p) {
++        int wid = parseInt(p.get("world"), -1);
++        if (wid < 0) {
++            return server.getWorlds();
++        }
++        World w = server.getWorld(wid);
++        if (w == null) {
++            throw new IllegalArgumentException("unknown world " + wid);
++        }
++        return List.of(w);
++    }
++
++    private static Character findOnline(Server server, String name) {
++        for (World w : server.getWorlds()) {
++            Collection<Character> all = w.getPlayerStorage().getAllCharacters();
++            for (Character chr : all) {
++                if (chr.getName().equalsIgnoreCase(name)) {
++                    return chr;
++                }
++            }
++        }
++        return null;
++    }
++
++    private static String require(Map<String, String> p, String key) {
++        String v = p.get(key);
++        if (v == null || v.isEmpty()) {
++            throw new IllegalArgumentException("missing parameter: " + key);
++        }
++        return v;
++    }
++
++    private static int parseInt(String s, int def) {
++        if (s == null || s.isBlank()) {
++            return def;
++        }
++        try {
++            return Integer.parseInt(s.trim());
++        } catch (NumberFormatException e) {
++            throw new IllegalArgumentException("not a number: " + s);
++        }
++    }
++
++    private static String safe(String s) {
++        return s == null ? "" : s;
++    }
++
++    private static Map<String, String> parseForm(String raw) {
++        Map<String, String> m = new HashMap<>();
++        if (raw == null || raw.isEmpty()) {
++            return m;
++        }
++        for (String pair : raw.split("&")) {
++            int i = pair.indexOf('=');
++            String k = i < 0 ? pair : pair.substring(0, i);
++            String v = i < 0 ? "" : pair.substring(i + 1);
++            m.put(URLDecoder.decode(k, StandardCharsets.UTF_8), URLDecoder.decode(v, StandardCharsets.UTF_8));
++        }
++        return m;
++    }
++
++    /** Serializes maps, lists, strings, numbers and booleans. */
++    private static String toJson(Object o) {
++        StringBuilder sb = new StringBuilder();
++        writeJson(sb, o);
++        return sb.toString();
++    }
++
++    private static void writeJson(StringBuilder sb, Object o) {
++        if (o == null) {
++            sb.append("null");
++        } else if (o instanceof Number || o instanceof Boolean) {
++            sb.append(o);
++        } else if (o instanceof Map<?, ?> m) {
++            sb.append('{');
++            boolean first = true;
++            for (Map.Entry<?, ?> e : m.entrySet()) {
++                if (!first) {
++                    sb.append(',');
++                }
++                first = false;
++                writeJson(sb, String.valueOf(e.getKey()));
++                sb.append(':');
++                writeJson(sb, e.getValue());
++            }
++            sb.append('}');
++        } else if (o instanceof Collection<?> c) {
++            sb.append('[');
++            boolean first = true;
++            for (Object x : c) {
++                if (!first) {
++                    sb.append(',');
++                }
++                first = false;
++                writeJson(sb, x);
++            }
++            sb.append(']');
++        } else {
++            String str = o.toString();
++            sb.append('"');
++            for (int i = 0; i < str.length(); i++) {
++                char c = str.charAt(i);
++                switch (c) {
++                    case '"' -> sb.append("\\\"");
++                    case '\\' -> sb.append("\\\\");
++                    case '\n' -> sb.append("\\n");
++                    case '\r' -> sb.append("\\r");
++                    case '\t' -> sb.append("\\t");
++                    default -> {
++                        if (c < 0x20) {
++                            sb.append(String.format("\\u%04x", (int) c));
++                        } else {
++                            sb.append(c);
++                        }
++                    }
++                }
++            }
++            sb.append('"');
++        }
++    }
++
++    private static String ok() {
++        return "{\"ok\":true}";
++    }
++
++    private static String err(String msg) {
++        return new Json().obj().kv("ok", false).kv("error", msg).end().toString();
++    }
++
++    private static void send(HttpExchange ex, int code, String body) throws IOException {
++        byte[] b = body.getBytes(StandardCharsets.UTF_8);
++        ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
++        ex.sendResponseHeaders(code, b.length);
++        try (OutputStream os = ex.getResponseBody()) {
++            os.write(b);
++        }
++    }
++
++    /** Minimal streaming JSON writer, enough for flat objects and arrays. */
++    private static final class Json {
++        private final StringBuilder sb = new StringBuilder();
++        private final java.util.ArrayDeque<java.lang.Character> stack = new java.util.ArrayDeque<>();
++        private boolean needComma = false;
++
++        private void comma() {
++            if (needComma) {
++                sb.append(',');
++            }
++        }
++
++        Json obj() {
++            comma();
++            sb.append('{');
++            stack.push('{');
++            needComma = false;
++            return this;
++        }
++
++        Json arr() {
++            comma();
++            sb.append('[');
++            stack.push('[');
++            needComma = false;
++            return this;
++        }
++
++        Json end() {
++            sb.append(stack.pop() == '{' ? '}' : ']');
++            needComma = true;
++            return this;
++        }
++
++        Json key(String k) {
++            comma();
++            str(k);
++            sb.append(':');
++            needComma = false;
++            return this;
++        }
++
++        Json kv(String k, Object v) {
++            key(k);
++            if (v == null) {
++                sb.append("null");
++            } else if (v instanceof Number || v instanceof Boolean) {
++                sb.append(v);
++            } else {
++                str(v.toString());
++            }
++            needComma = true;
++            return this;
++        }
++
++        private void str(String s) {
++            sb.append('"');
++            for (int i = 0; i < s.length(); i++) {
++                char c = s.charAt(i);
++                switch (c) {
++                    case '"' -> sb.append("\\\"");
++                    case '\\' -> sb.append("\\\\");
++                    case '\n' -> sb.append("\\n");
++                    case '\r' -> sb.append("\\r");
++                    case '\t' -> sb.append("\\t");
++                    default -> {
++                        if (c < 0x20) {
++                            sb.append(String.format("\\u%04x", (int) c));
++                        } else {
++                            sb.append(c);
++                        }
++                    }
++                }
++            }
++            sb.append('"');
++        }
++
++        @Override
++        public String toString() {
++            return sb.toString();
++        }
++    }
++}
+diff --git a/src/main/java/net/server/bots/Bot.java b/src/main/java/net/server/bots/Bot.java
+new file mode 100644
+index 000000000..d36996cc2
+--- /dev/null
++++ b/src/main/java/net/server/bots/Bot.java
+@@ -0,0 +1,587 @@
++package net.server.bots;
++
++import client.Character;
++import net.opcodes.SendOpcode;
++import net.packet.OutPacket;
++import net.packet.Packet;
++import net.server.channel.handlers.AbstractDealDamageHandler.AttackTarget;
++import server.life.Monster;
++import server.maps.MapItem;
++import server.maps.MapObject;
++import server.maps.MapleMap;
++import server.movement.AbsoluteLifeMovement;
++import tools.PacketCreator;
++
++import java.awt.Point;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.ThreadLocalRandom;
++
++/**
++ * One bot: a character standing on one platform of one map, driven by a small state machine.
++ * Town bots idle, wander, sit and chat. Grind bots hunt monsters on their platform, sometimes loot
++ * their own drops, take the occasional hit, and come back a little later when they die.
++ */
++final class Bot {
++    enum State { IDLE, WALK, SIT, HUNT, LOOT, DEAD, GONE }
++
++    // v83 stances (odd = facing left)
++    private static final int WALK_R = 2, STAND_R = 4;
++    private static final double WALK_SPEED = 125; // px/s at 100% speed
++    private static final int MOVE_PACKET_MS = 500;
++
++    final Character chr;
++    final BotConfig.MapPlan plan;
++    final int world;
++    final int channel;
++    final BotFactory.AttackStyle style;
++    final int maxHp;
++    final long expiresAt;
++
++    private MapleMap map;
++    private Platforms platforms;
++    private Platforms.Chain chain;
++    private double x;
++    private boolean left;
++    private int hp;
++
++    State state = State.IDLE;
++    private long stateUntil;
++    private double walkTo;
++    private Monster target;
++    private MapItem loot;
++    private int lootLeft;
++    private long nextChat;
++    private long nextEmote;
++    private long nextAttack;
++    private long noTargetSince;
++    private long respawnAt;
++    private Monster unreachable;
++    private long unreachableUntil;
++
++    // movement packet bookkeeping
++    private long lastMoveSent;
++    private Point lastSentPos;
++    private boolean lastSentMoving;
++    private long tickNow;
++    private long segStart;      // when the movement not yet sent began
++    private boolean segOpen;    // there is walking that no packet has covered yet
++
++    Bot(BotFactory.Built built, BotConfig.MapPlan plan, int world, int channel, long now, BotConfig cfg) {
++        this.chr = built.chr();
++        this.style = built.style();
++        this.maxHp = built.maxHp();
++        this.plan = plan;
++        this.world = world;
++        this.channel = channel;
++        this.hp = maxHp;
++        ThreadLocalRandom r = ThreadLocalRandom.current();
++        long life = (cfg.lifetimeMinMin + (long) r.nextInt(cfg.lifetimeMaxMin - cfg.lifetimeMinMin + 1)) * 60_000L;
++        this.expiresAt = now + life;
++        scheduleChat(now, cfg, true);
++        this.nextEmote = now + 20_000 + r.nextInt(60_000);
++    }
++
++    String name() {
++        return chr.getName();
++    }
++
++    int mapId() {
++        return plan.mapId();
++    }
++
++    // ---------------------------------------------------------------- entering and leaving the map
++
++    /** Places the bot on a suitable platform of the map. Returns false when the map has nowhere to stand. */
++    boolean enter(MapleMap m, Platforms p, long now) {
++        this.map = m;
++        this.platforms = p;
++        Platforms.Chain c = pickChain();
++        if (c == null) {
++            return false;
++        }
++        chain = c;
++        ThreadLocalRandom r = ThreadLocalRandom.current();
++        x = c.safeMin() + r.nextInt(Math.max(1, c.safeMax() - c.safeMin()));
++        left = r.nextBoolean();
++        hp = maxHp;
++        Point pos = new Point((int) x, c.yAt(x));
++        chr.setMap(m);
++        chr.setPosition(pos);
++        chr.setStance(stance(false));
++        BotFactory.setChair(chr, -1);
++        m.addBot(chr);
++        lastSentPos = pos;
++        lastMoveSent = now;
++        lastSentMoving = false;
++        segOpen = false;
++        moving = false;
++        walkTo = x;
++        target = null;
++        loot = null;
++        goIdle(now, 1500, 5000);
++        return true;
++    }
++
++    void leave() {
++        if (map != null) {
++            try {
++                if (chr.getChair() > 0) {
++                    BotFactory.setChair(chr, -1);
++                }
++                map.removeBot(chr);
++            } catch (Exception ignored) {
++                // map already gone (server restarting)
++            }
++        }
++    }
++
++    /** Picks a platform: for grinding, one that has monsters on it; otherwise any roomy one. */
++    private Platforms.Chain pickChain() {
++        List<Platforms.Chain> ok = platforms.walkable(plan.kind() == BotConfig.Kind.TOWN ? 150 : 120);
++        if (ok.isEmpty()) {
++            return null;
++        }
++        ThreadLocalRandom r = ThreadLocalRandom.current();
++        if (plan.kind() == BotConfig.Kind.GRIND) {
++            int[] weight = new int[ok.size()];
++            int total = 0;
++            for (Monster mob : map.getAllMonsters()) {
++                Point mp = mob.getPosition();
++                for (int k = 0; k < ok.size(); k++) {
++                    if (ok.get(k).holds(mp.x, mp.y, 40)) {
++                        weight[k]++;
++                        total++;
++                        break;
++                    }
++                }
++            }
++            if (total > 0) {
++                int roll = r.nextInt(total);
++                for (int k = 0; k < ok.size(); k++) {
++                    roll -= weight[k];
++                    if (roll < 0) {
++                        return ok.get(k);
++                    }
++                }
++            }
++        }
++        // towns: favour the bigger platforms (streets) over ledges
++        return ok.get(r.nextInt(Math.min(ok.size(), Math.max(3, ok.size() / 2))));
++    }
++
++    // ---------------------------------------------------------------- the main loop
++
++    void tick(long now, double dtSec, BotConfig cfg) {
++        tickNow = now;
++        if (state == State.GONE) {
++            return;
++        }
++        if (state == State.DEAD) {
++            if (now >= respawnAt) {
++                if (!enter(map, platforms, now)) {
++                    state = State.GONE;
++                }
++            }
++            return;
++        }
++
++        if (now >= nextChat) {
++            chat(cfg);
++            scheduleChat(now, cfg, false);
++        }
++        if (now >= nextEmote) {
++            emote();
++            nextEmote = now + 25_000 + ThreadLocalRandom.current().nextInt(70_000);
++        }
++
++        switch (state) {
++            case IDLE -> idle(now, cfg);
++            case WALK -> {
++                if (walkToward(walkTo, dtSec)) {
++                    goIdle(now, 2000, 9000);
++                }
++            }
++            case SIT -> {
++                moving = false; // never move while seated
++                if (now >= stateUntil) {
++                    standUp();
++                    goIdle(now, 1000, 4000);
++                }
++            }
++            case HUNT -> hunt(now, dtSec, cfg);
++            case LOOT -> lootStep(now, dtSec);
++            default -> {
++            }
++        }
++        flushMovement(now);
++    }
++
++    private void idle(long now, BotConfig cfg) {
++        if (plan.kind() == BotConfig.Kind.GRIND && cfg.fight) {
++            state = State.HUNT;
++            return;
++        }
++        if (now < stateUntil) {
++            return;
++        }
++        ThreadLocalRandom r = ThreadLocalRandom.current();
++        double roll = r.nextDouble();
++        if (plan.kind() == BotConfig.Kind.TOWN && roll < cfg.sitChance && cfg.chairs.length > 0) {
++            sit(cfg.chairs[r.nextInt(cfg.chairs.length)]);
++            state = State.SIT;
++            stateUntil = now + 20_000 + r.nextInt(70_000);
++        } else if (roll < 0.75) {
++            double span = Math.min(450, (chain.safeMax() - chain.safeMin()) / 2.0);
++            walkTo = clampX(x + (r.nextBoolean() ? 1 : -1) * (60 + r.nextDouble() * span));
++            state = State.WALK;
++        } else {
++            goIdle(now, 3000, 12000);
++        }
++    }
++
++    // ---------------------------------------------------------------- grinding
++
++    private void hunt(long now, double dtSec, BotConfig cfg) {
++        if (!cfg.fight) {
++            goIdle(now, 1000, 3000);
++            return;
++        }
++        if (target == null || !target.isAlive() || target.getMap() != map || !onMyChain(target.getPosition())) {
++            target = findTarget(now);
++            if (target == null) {
++                if (noTargetSince == 0) {
++                    noTargetSince = now;
++                }
++                // nothing here: stroll, and after a while try another platform with monsters on it
++                if (now - noTargetSince > 25_000) {
++                    noTargetSince = 0;
++                    relocate(now);
++                    return;
++                }
++                if (!lastSentMoving && ThreadLocalRandom.current().nextInt(12) == 0) {
++                    walkTo = clampX(x + (ThreadLocalRandom.current().nextBoolean() ? 1 : -1) * (80 + ThreadLocalRandom.current().nextInt(250)));
++                }
++                walkToward(walkTo, dtSec);
++                return;
++            }
++            noTargetSince = 0;
++        }
++
++        Point mp = target.getPosition();
++        double range = style.ranged() ? 260 : 60;
++        double dist = Math.abs(mp.x - x);
++        if (dist > range) {
++            // stop just inside range, on our side of the monster
++            double stopAt = mp.x + (mp.x < x ? range * 0.8 : -range * 0.8);
++            if (walkToward(clampX(stopAt), dtSec)) {
++                // got as close as the platform allows and still can't reach it: pick another one for a while
++                unreachable = target;
++                unreachableUntil = now + 10_000;
++                target = null;
++            }
++            return;
++        }
++        if (lastSentMoving) {
++            halt();
++        }
++        left = mp.x < x;
++        Monster mob = target;
++        if (now >= nextAttack) {
++            attack(mob, cfg, now);
++            nextAttack = now + 550 + style.speed() * 70L + ThreadLocalRandom.current().nextInt(250);
++        }
++        if (state == State.HUNT && mob.isAlive()) {
++            maybeGetHit(mob, dtSec, now, cfg);
++        }
++    }
++
++    private boolean onMyChain(Point p) {
++        return chain.holds(p.x, p.y, 45);
++    }
++
++    private Monster findTarget(long now) {
++        Monster best = null;
++        double bestD = Double.MAX_VALUE;
++        for (Monster mob : map.getAllMonsters()) {
++            if (!mob.isAlive() || mob.isBoss() || mob.getStats().isFriendly()) {
++                continue;
++            }
++            if (mob == unreachable && now < unreachableUntil) {
++                continue;
++            }
++            Point p = mob.getPosition();
++            if (!onMyChain(p)) {
++                continue;
++            }
++            double d = Math.abs(p.x - x);
++            if (d < bestD) {
++                bestD = d;
++                best = mob;
++            }
++        }
++        return best;
++    }
++
++    private void attack(Monster mob, BotConfig cfg, long now) {
++        ThreadLocalRandom r = ThreadLocalRandom.current();
++        // a few hits per monster, whatever its level: looks like a player fighting at the right level
++        int hits = 2 + r.nextInt(5);
++        int damage = Math.max(1, (int) (mob.getMaxHp() / (double) hits * (0.85 + r.nextDouble() * 0.3)));
++        int action = style.actions()[r.nextInt(style.actions().length)];
++        int dirByte = action & 0xFF;
++        int stanceByte = (left ? 0x80 : 0) | ((action >> 8) & 0x7F);
++        int countAndLines = (1 << 4) | 1; // one monster, one damage line
++        Map<Integer, AttackTarget> targets = Map.of(mob.getObjectId(), new AttackTarget((short) 0, List.of(damage)));
++        Packet p = style.ranged()
++                ? PacketCreator.rangedAttack(chr, 0, 0, stanceByte, countAndLines, style.projectile(), targets, style.speed(), dirByte, 0)
++                : PacketCreator.closeRangeAttack(chr, 0, 0, stanceByte, countAndLines, targets, style.speed(), dirByte, 0);
++        map.broadcastMessage(chr, p, false, true);
++
++        boolean wasAlive = mob.isAlive();
++        map.damageMonster(chr, mob, damage);
++        if (wasAlive && !mob.isAlive()) {
++            target = null;
++            if (r.nextDouble() < cfg.lootChance) {
++                state = State.LOOT;
++                lootLeft = 1 + r.nextInt(3);
++                loot = null;
++                stateUntil = now + 700; // give the drops a moment to land
++            }
++        }
++    }
++
++    private void maybeGetHit(Monster mob, double dtSec, long now, BotConfig cfg) {
++        if (Math.abs(mob.getPosition().x - x) > 90) {
++            regen(dtSec);
++            return;
++        }
++        ThreadLocalRandom r = ThreadLocalRandom.current();
++        if (r.nextDouble() > 0.12 * dtSec) {
++            return;
++        }
++        int dmg = Math.max(1, (int) (mob.getPADamage() * (0.4 + r.nextDouble() * 0.6)) - chr.getLevel() / 3);
++        hp -= dmg;
++        map.broadcastMessage(chr, PacketCreator.damagePlayer(-1, mob.getId(), chr.getId(), dmg, 0, left ? 1 : 0, false, 0, false, 0, 0, 0), false);
++        if (hp <= 0) {
++            die(now, cfg);
++        } else if (hp < maxHp * 0.3 && r.nextInt(3) != 0) {
++            hp = Math.min(maxHp, hp + maxHp / 2); // drinks a potion
++        }
++    }
++
++    private void regen(double dtSec) {
++        if (hp < maxHp) {
++            hp = Math.min(maxHp, hp + (int) Math.max(1, maxHp * 0.03 * dtSec));
++        }
++    }
++
++    private void die(long now, BotConfig cfg) {
++        ThreadLocalRandom r = ThreadLocalRandom.current();
++        leave();
++        state = State.DEAD;
++        target = null;
++        loot = null;
++        respawnAt = now + (cfg.respawnMinSec + (long) r.nextInt(cfg.respawnMaxSec - cfg.respawnMinSec + 1)) * 1000L;
++    }
++
++    /** Moves to another platform (looks like leaving through a portal and coming back). */
++    private void relocate(long now) {
++        leave();
++        if (!enter(map, platforms, now)) {
++            state = State.GONE;
++        }
++    }
++
++    private void lootStep(long now, double dtSec) {
++        if (now < stateUntil) {
++            return;
++        }
++        if (loot == null || loot.isPickedUp()) {
++            loot = findLoot();
++            if (loot == null || lootLeft <= 0) {
++                state = State.HUNT;
++                return;
++            }
++        }
++        if (!walkToward(loot.getPosition().x, dtSec)) {
++            return;
++        }
++        halt();
++        MapItem it = loot;
++        loot = null;
++        lootLeft--;
++        it.lockItem();
++        try {
++            if (!it.isPickedUp()) {
++                map.pickItemDrop(PacketCreator.removeItemFromMap(it.getObjectId(), 2, chr.getId()), it);
++            }
++        } finally {
++            it.unlockItem();
++        }
++        stateUntil = now + 250;
++    }
++
++    /** Only its own drops, on its own platform, so bots never take loot from players. */
++    private MapItem findLoot() {
++        MapItem best = null;
++        double bestD = 400;
++        for (MapObject o : map.getItems()) {
++            if (!(o instanceof MapItem it) || it.isPickedUp() || it.getOwnerId() != chr.getId()) {
++                continue;
++            }
++            Point p = it.getPosition();
++            if (!chain.holds(p.x, p.y, 45)) {
++                continue;
++            }
++            double d = Math.abs(p.x - x);
++            if (d < bestD) {
++                bestD = d;
++                best = it;
++            }
++        }
++        return best;
++    }
++
++    // ---------------------------------------------------------------- town behaviour
++
++    private void sit(int chairId) {
++        halt();
++        flushMovement(tickNow);
++        BotFactory.setChair(chr, chairId);
++        map.broadcastMessage(chr, PacketCreator.showChair(chr.getId(), chairId), false);
++    }
++
++    private void standUp() {
++        if (chr.getChair() > 0) {
++            BotFactory.setChair(chr, -1);
++            map.broadcastMessage(chr, PacketCreator.showChair(chr.getId(), 0), false);
++        }
++    }
++
++    private void chat(BotConfig cfg) {
++        List<String> lines = plan.kind() == BotConfig.Kind.TOWN ? cfg.townChat : cfg.grindChat;
++        if (lines.isEmpty() || map == null) {
++            return;
++        }
++        String line = lines.get(ThreadLocalRandom.current().nextInt(lines.size()));
++        map.broadcastMessage(chr, PacketCreator.getChatText(chr.getId(), line, false, 0), false);
++    }
++
++    private void emote() {
++        map.broadcastMessage(chr, PacketCreator.facialExpression(chr, 1 + ThreadLocalRandom.current().nextInt(7)), false);
++    }
++
++    private void scheduleChat(long now, BotConfig cfg, boolean first) {
++        ThreadLocalRandom r = ThreadLocalRandom.current();
++        long min = cfg.chatMinSec * 1000L;
++        long max = cfg.chatMaxSec * 1000L;
++        if (plan.kind() == BotConfig.Kind.GRIND) {
++            min *= 2;
++            max *= 2; // grinders talk less
++        }
++        long wait = min + (long) (r.nextDouble() * (max - min));
++        nextChat = now + (first ? r.nextLong(Math.max(1, wait)) : wait);
++    }
++
++    private void goIdle(long now, int minMs, int maxMs) {
++        halt();
++        state = State.IDLE;
++        stateUntil = now + minMs + ThreadLocalRandom.current().nextInt(Math.max(1, maxMs - minMs));
++    }
++
++    // ---------------------------------------------------------------- movement
++
++    private double clampX(double tx) {
++        return Math.max(chain.safeMin(), Math.min(chain.safeMax(), tx));
++    }
++
++    /** Walks toward tx at walking speed. Returns true once there. */
++    private boolean walkToward(double tx, double dtSec) {
++        if (state == State.SIT) {
++            return true;
++        }
++        tx = clampX(tx);
++        double dx = tx - x;
++        if (Math.abs(dx) < 4) {
++            return true;
++        }
++        left = dx < 0;
++        double step = Math.min(Math.abs(dx), WALK_SPEED * dtSec);
++        if (!segOpen) {
++            segOpen = true;
++            segStart = tickNow - Math.round(step / WALK_SPEED * 1000);
++        }
++        x += left ? -step : step;
++        moving = true;
++        return false;
++    }
++
++    private boolean moving;
++
++    private void halt() {
++        moving = false;
++    }
++
++    private int stance(boolean walking) {
++        return (walking ? WALK_R : STAND_R) + (left ? 1 : 0);
++    }
++
++    /**
++     * Sends the walking done since the last packet to everyone on the map: every MOVE_PACKET_MS while
++     * walking, and right away on stopping. Each fragment lasts exactly as long as the walk it covers,
++     * so the client plays it at walking speed and the bot ends where the server thinks it is.
++     */
++    private void flushMovement(long now) {
++        if (map == null || state == State.DEAD || state == State.GONE) {
++            return;
++        }
++        Point pos = new Point((int) Math.round(x), chain.yAt(x));
++        boolean stopping = !moving && (lastSentMoving || segOpen);
++        if (!stopping) {
++            if (!moving || !segOpen || now - segStart < MOVE_PACKET_MS) {
++                moving = false;
++                return;
++            }
++        }
++        OutPacket p = OutPacket.create(SendOpcode.MOVE_PLAYER);
++        p.writeInt(chr.getId());
++        p.writePos(lastSentPos);
++        int walked = segOpen ? (int) Math.max(30, Math.min(5_000, now - segStart)) : 0;
++        p.writeByte(walked > 0 && stopping ? 2 : 1);
++        if (walked > 0) {
++            int vx = (int) Math.round((pos.x - lastSentPos.x) * 1000.0 / walked);
++            AbsoluteLifeMovement w = new AbsoluteLifeMovement(0, pos, walked, stance(true));
++            w.setFh(chain.segAt(pos.x).id());
++            w.setPixelsPerSecond(new Point(vx, 0));
++            w.serialize(p);
++        }
++        int st = stance(!stopping);
++        if (stopping) {
++            AbsoluteLifeMovement stand = new AbsoluteLifeMovement(0, pos, 30, st);
++            stand.setFh(chain.segAt(pos.x).id());
++            stand.setPixelsPerSecond(new Point(0, 0));
++            stand.serialize(p);
++        }
++        map.broadcastMessage(chr, p, false);
++
++        chr.setPosition(pos);
++        chr.setStance(st);
++
++        lastMoveSent = now;
++        lastSentPos = pos;
++        lastSentMoving = !stopping;
++        segOpen = !stopping;
++        segStart = now;
++        moving = false;
++    }
++
++    // ---------------------------------------------------------------- status
++
++    Map<String, Object> describe() {
++        return Map.of(
++                "name", chr.getName(), "level", chr.getLevel(), "job", chr.getJob().getId(),
++                "world", world, "channel", channel, "map", plan.mapId(), "kind", plan.kind().name().toLowerCase(),
++                "state", state.name().toLowerCase(), "hp", Math.max(0, hp), "maxHp", maxHp);
++    }
++}
+diff --git a/src/main/java/net/server/bots/BotClient.java b/src/main/java/net/server/bots/BotClient.java
+new file mode 100644
+index 000000000..f7ad33ea7
+--- /dev/null
++++ b/src/main/java/net/server/bots/BotClient.java
+@@ -0,0 +1,19 @@
++package net.server.bots;
++
++import client.Client;
++import net.packet.Packet;
++
++/**
++ * A client with no network connection behind it. Every packet the server would send to a bot is dropped.
++ * Bots are never "logged in", which keeps them out of saving, monster control and the player storages.
++ */
++public final class BotClient extends Client {
++    public BotClient(int world, int channel) {
++        super(Type.CHANNEL, -1, "bot", null, world, channel);
++    }
++
++    @Override
++    public void sendPacket(Packet packet) {
++        // nobody is listening
++    }
++}
+diff --git a/src/main/java/net/server/bots/BotConfig.java b/src/main/java/net/server/bots/BotConfig.java
+new file mode 100644
+index 000000000..7380871cc
+--- /dev/null
++++ b/src/main/java/net/server/bots/BotConfig.java
+@@ -0,0 +1,138 @@
++package net.server.bots;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * The bot plan sent by the dashboard. Everything has a safe default so a partial config still works.
++ */
++public final class BotConfig {
++    public enum Kind { TOWN, GRIND }
++
++    public record MapPlan(int mapId, Kind kind, int count, int minLevel, int maxLevel) {}
++
++    /** cls bitmask: 1 beginner, 2 warrior, 4 magician, 8 bowman, 16 thief, 32 pirate. wt: weapon type (itemId / 10000), 0 for armor. */
++    public record Gear(int id, String slot, int level, int cls, int weaponType) {}
++
++    public long version;
++    public boolean enabled;
++    /** Density multiplier per channel number (1-based, applies to every world). Missing = 0. */
++    public final Map<Integer, Double> channelDensity = new HashMap<>();
++    public final List<MapPlan> maps = new ArrayList<>();
++    public final List<Gear> gear = new ArrayList<>();
++    public int[] hairMale = {30000, 30020, 30030};
++    public int[] hairFemale = {31000, 31040, 31050};
++    public int[] faceMale = {20000, 20001, 20002};
++    public int[] faceFemale = {21000, 21001, 21002};
++    public int[] chairs = {3010000};
++    public List<String> townChat = new ArrayList<>(List.of("hi", "lol", "anyone selling pots?"));
++    public List<String> grindChat = new ArrayList<>(List.of("ugh", "almost lvl", "nice drop"));
++
++    public int chatMinSec = 40;
++    public int chatMaxSec = 180;
++    public double sitChance = 0.25;
++    public double lootChance = 0.35;
++    public int respawnMinSec = 6;
++    public int respawnMaxSec = 20;
++    public boolean fight = true;
++    public int lifetimeMinMin = 20;
++    public int lifetimeMaxMin = 90;
++    public int spawnsPerCycle = 4;
++
++    public static BotConfig fromJson(String text) {
++        Map<String, Object> o = Json.obj(Json.parse(text));
++        BotConfig c = new BotConfig();
++        c.version = (long) Json.dbl(o.get("version"), 0);
++        c.enabled = Json.bool(o.get("enabled"), false);
++
++        for (Map.Entry<String, Object> e : Json.obj(o.get("channels")).entrySet()) {
++            try {
++                c.channelDensity.put(Integer.parseInt(e.getKey()), Math.max(0, Math.min(5, Json.dbl(e.getValue(), 0))));
++            } catch (NumberFormatException ignored) {
++            }
++        }
++
++        for (Object x : Json.arr(o.get("maps"))) {
++            Map<String, Object> m = Json.obj(x);
++            int id = Json.num(m.get("id"), 0);
++            int count = Math.max(0, Math.min(60, Json.num(m.get("count"), 0)));
++            if (id <= 0 || count == 0) {
++                continue;
++            }
++            Kind kind = "town".equalsIgnoreCase(Json.str(m.get("kind"), "")) ? Kind.TOWN : Kind.GRIND;
++            int min = Math.max(1, Math.min(200, Json.num(m.get("min"), 1)));
++            int max = Math.max(min, Math.min(200, Json.num(m.get("max"), min)));
++            c.maps.add(new MapPlan(id, kind, count, min, max));
++        }
++
++        for (Object x : Json.arr(o.get("equips"))) {
++            Map<String, Object> m = Json.obj(x);
++            int id = Json.num(m.get("id"), 0);
++            String slot = Json.str(m.get("slot"), "");
++            if (id > 0 && slotOf(slot) != 0) {
++                c.gear.add(new Gear(id, slot, Json.num(m.get("lv"), 0), Json.num(m.get("cls"), 63), Json.num(m.get("wt"), 0)));
++            }
++        }
++
++        Map<String, Object> hair = Json.obj(o.get("hair"));
++        Map<String, Object> face = Json.obj(o.get("face"));
++        c.hairMale = nonEmpty(Json.ints(hair.get("m")), c.hairMale);
++        c.hairFemale = nonEmpty(Json.ints(hair.get("f")), c.hairFemale);
++        c.faceMale = nonEmpty(Json.ints(face.get("m")), c.faceMale);
++        c.faceFemale = nonEmpty(Json.ints(face.get("f")), c.faceFemale);
++        c.chairs = nonEmpty(Json.ints(o.get("chairs")), c.chairs);
++
++        Map<String, Object> chat = Json.obj(o.get("chat"));
++        List<String> town = Json.strings(chat.get("town"));
++        List<String> grind = Json.strings(chat.get("grind"));
++        if (!town.isEmpty()) {
++            c.townChat = town;
++        }
++        if (!grind.isEmpty()) {
++            c.grindChat = grind;
++        }
++
++        Map<String, Object> b = Json.obj(o.get("behavior"));
++        c.chatMinSec = clamp(Json.num(b.get("chatMinSec"), c.chatMinSec), 5, 3600);
++        c.chatMaxSec = clamp(Json.num(b.get("chatMaxSec"), c.chatMaxSec), c.chatMinSec, 7200);
++        c.sitChance = Math.max(0, Math.min(1, Json.dbl(b.get("sitChance"), c.sitChance)));
++        c.lootChance = Math.max(0, Math.min(1, Json.dbl(b.get("lootChance"), c.lootChance)));
++        c.respawnMinSec = clamp(Json.num(b.get("respawnMinSec"), c.respawnMinSec), 1, 600);
++        c.respawnMaxSec = clamp(Json.num(b.get("respawnMaxSec"), c.respawnMaxSec), c.respawnMinSec, 1200);
++        c.fight = Json.bool(b.get("fight"), c.fight);
++        c.lifetimeMinMin = clamp(Json.num(b.get("lifetimeMinMin"), c.lifetimeMinMin), 1, 1440);
++        c.lifetimeMaxMin = clamp(Json.num(b.get("lifetimeMaxMin"), c.lifetimeMaxMin), c.lifetimeMinMin, 2880);
++        c.spawnsPerCycle = clamp(Json.num(b.get("spawnsPerCycle"), c.spawnsPerCycle), 1, 50);
++        return c;
++    }
++
++    /** Equipped-inventory position for a gear slot name, 0 if unknown. */
++    public static int slotOf(String slot) {
++        return switch (slot) {
++            case "cap" -> -1;
++            case "top", "overall" -> -5;
++            case "pants" -> -6;
++            case "shoes" -> -7;
++            case "glove" -> -8;
++            case "cape" -> -9;
++            case "shield" -> -10;
++            case "weapon" -> -11;
++            default -> 0;
++        };
++    }
++
++    private static int clamp(int v, int lo, int hi) {
++        return Math.max(lo, Math.min(hi, v));
++    }
++
++    private static int[] nonEmpty(int[] a, int[] def) {
++        return a.length > 0 ? a : def;
++    }
++
++    public int desiredCount(MapPlan plan, int channel) {
++        double d = channelDensity.getOrDefault(channel, 0.0);
++        return (int) Math.round(plan.count() * d);
++    }
++}
+diff --git a/src/main/java/net/server/bots/BotFactory.java b/src/main/java/net/server/bots/BotFactory.java
+new file mode 100644
+index 000000000..a300c6322
+--- /dev/null
++++ b/src/main/java/net/server/bots/BotFactory.java
+@@ -0,0 +1,313 @@
++package net.server.bots;
++
++import client.Character;
++import client.Job;
++import client.SkinColor;
++import client.inventory.Equip;
++import client.inventory.InventoryType;
++import client.inventory.Item;
++import server.ItemInformationProvider;
++
++import java.lang.reflect.Field;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.ThreadLocalRandom;
++
++/** Builds bot characters: a unique name, a look, a job that fits the level, and gear for that job and level. */
++public final class BotFactory {
++    private BotFactory() {
++    }
++
++    // ---------------------------------------------------------------- attack styles, from the weapon's own animations
++    /** actions: indices into the v83 character action table (Character.wz body order). */
++    public record AttackStyle(int[] actions, boolean ranged, int projectile, int speed) {}
++
++    public static AttackStyle styleFor(int weaponType) {
++        return switch (weaponType) {
++            case 130, 131, 132, 133 -> new AttackStyle(new int[]{5, 6, 7, 16}, false, 0, 4);  // swingO1-3, stabO1
++            case 140, 141, 142 -> new AttackStyle(new int[]{9, 10, 11}, false, 0, 6);         // swingT1-3
++            case 143 -> new AttackStyle(new int[]{10, 13, 14, 19, 20}, false, 0, 6);          // swingT2, swingP1-2, stabT1-2
++            case 144 -> new AttackStyle(new int[]{10, 13, 14, 19}, false, 0, 6);
++            case 137, 138 -> new AttackStyle(new int[]{5, 6, 7, 16}, false, 0, 4);            // wand/staff basic swing
++            case 145 -> new AttackStyle(new int[]{22}, true, 2060000, 6);                     // bow: shoot1, arrows
++            case 146 -> new AttackStyle(new int[]{23}, true, 2061000, 6);                     // crossbow: shoot2, bolts
++            case 147 -> new AttackStyle(new int[]{5, 6, 7}, true, 2070000, 4);                // claw: throwing stars
++            case 148 -> new AttackStyle(new int[]{5, 6, 7}, false, 0, 4);                     // knuckle
++            case 149 -> new AttackStyle(new int[]{22}, true, 2330000, 4);                     // gun: shoot1, bullets
++            default -> new AttackStyle(new int[]{5, 6, 7}, false, 0, 5);
++        };
++    }
++
++    // ---------------------------------------------------------------- equipment slots
++    public static int slotOf(String slot) {
++        return BotConfig.slotOf(slot);
++    }
++
++    // ---------------------------------------------------------------- jobs
++    public static int pickJob(int level, ThreadLocalRandom r) {
++        if (level < 10) {
++            return 0;
++        }
++        int base = (1 + r.nextInt(5)) * 100;
++        if (level < 30) {
++            return base;
++        }
++        int branches = base <= 200 ? 3 : 2;
++        int job = base + 10 * (1 + r.nextInt(branches));
++        if (level >= 120) {
++            job += 2;
++        } else if (level >= 70) {
++            job += 1;
++        }
++        return job;
++    }
++
++    static int classBit(int job) {
++        return switch (job / 100) {
++            case 1 -> 2;
++            case 2 -> 4;
++            case 3 -> 8;
++            case 4 -> 16;
++            case 5 -> 32;
++            default -> 1;
++        };
++    }
++
++    static int[] weaponTypes(int job) {
++        int branch = job / 10 % 10;
++        return switch (job / 100) {
++            case 1 -> switch (branch) {
++                case 1 -> new int[]{130, 131, 140, 141};
++                case 2 -> new int[]{130, 132, 140, 142};
++                case 3 -> new int[]{143, 144};
++                default -> new int[]{130, 131, 132, 140, 141, 142, 143, 144};
++            };
++            case 2 -> new int[]{137, 138};
++            case 3 -> branch == 1 ? new int[]{145} : branch == 2 ? new int[]{146} : new int[]{145, 146};
++            case 4 -> branch == 1 ? new int[]{147} : branch == 2 ? new int[]{133} : new int[]{147, 133};
++            case 5 -> branch == 1 ? new int[]{148} : branch == 2 ? new int[]{149} : new int[]{148, 149};
++            default -> new int[]{130, 131, 132, 133};
++        };
++    }
++
++    // ---------------------------------------------------------------- names
++    private static final String[] START = {"Ka", "Mi", "Ra", "Lu", "Ze", "No", "Ki", "Sa", "Ta", "Ri", "Yu", "Ha", "Ji", "Ko", "Ma", "Ne", "Shi", "Ae", "Bo", "Da", "El", "Fi", "Gi", "Ia", "Jo", "Le", "Ny", "Os", "Pi", "Qu", "Ro", "Su", "Ve", "Wi", "Xi", "Zo"};
++    private static final String[] MID = {"ri", "na", "ko", "ra", "lo", "mi", "ze", "ta", "yu", "ki", "sa", "do", "ve", "li", "ne", "ro", "ka", "mu"};
++    private static final String[] END = {"", "", "n", "s", "x", "y", "o", "a", "i", "el", "or", "ie", "en", "us", "ix", "zz", "kun", "chan", "Ms", "XD", "z", "99", "07", "23"};
++    private static final Set<String> NAMES_IN_USE = ConcurrentHashMap.newKeySet();
++
++    static String newName(ThreadLocalRandom r) {
++        for (int attempt = 0; attempt < 40; attempt++) {
++            StringBuilder b = new StringBuilder(START[r.nextInt(START.length)]);
++            int mids = r.nextInt(3);
++            for (int k = 0; k < mids; k++) {
++                b.append(MID[r.nextInt(MID.length)]);
++            }
++            b.append(END[r.nextInt(END.length)]);
++            String n = b.toString();
++            if (r.nextInt(8) == 0) {
++                n = n.toLowerCase();
++            }
++            if (n.length() < 4 || n.length() > 12 || NAMES_IN_USE.contains(n.toLowerCase())) {
++                continue;
++            }
++            if (Character.canCreateChar(n) && NAMES_IN_USE.add(n.toLowerCase())) {
++                return n;
++            }
++        }
++        return null;
++    }
++
++    static void releaseName(String name) {
++        if (name != null) {
++            NAMES_IN_USE.remove(name.toLowerCase());
++        }
++    }
++
++    // ---------------------------------------------------------------- reflection for fields Cosmic has no setter for
++    private static final Field ID_FIELD = field("id");
++    private static final Field CHAIR_FIELD = field("chair");
++    private static final Field BOOK_FIELD = field("monsterbook");
++    private static final Field CASHSHOP_FIELD = field("cashshop");
++    /** One empty cash shop shared by every bot; the info window only reads its (empty) wish list. */
++    private static volatile server.CashShop sharedCashShop;
++
++    private static Field field(String name) {
++        try {
++            Field f = Character.class.getDeclaredField(name);
++            f.setAccessible(true);
++            return f;
++        } catch (ReflectiveOperationException e) {
++            throw new IllegalStateException("Cosmic's Character class changed: no field " + name, e);
++        }
++    }
++
++    static void setId(Character chr, int id) {
++        try {
++            ID_FIELD.setInt(chr, id);
++        } catch (IllegalAccessException e) {
++            throw new IllegalStateException(e);
++        }
++    }
++
++    static void setChair(Character chr, int chairItemId) {
++        try {
++            ((java.util.concurrent.atomic.AtomicInteger) CHAIR_FIELD.get(chr)).set(chairItemId);
++        } catch (IllegalAccessException e) {
++            throw new IllegalStateException(e);
++        }
++    }
++
++    /**
++     * Real characters get a Monster Book and a cash shop when they log in. Bots never log in, so they
++     * get empty ones here; without them a player's right-click > Personal Info on a bot failed.
++     */
++    private static void giveLoginData(Character chr) {
++        try {
++            BOOK_FIELD.set(chr, new client.MonsterBook());
++            server.CashShop cs = sharedCashShop;
++            if (cs == null) {
++                synchronized (BotFactory.class) {
++                    if (sharedCashShop == null) {
++                        sharedCashShop = new server.CashShop(-1, -1, 0);
++                    }
++                    cs = sharedCashShop;
++                }
++            }
++            CASHSHOP_FIELD.set(chr, cs);
++        } catch (IllegalAccessException | java.sql.SQLException e) {
++            throw new IllegalStateException(e);
++        }
++    }
++
++    // ---------------------------------------------------------------- building a bot
++    public record Built(Character chr, AttackStyle style, int maxHp) {}
++
++    static Built create(BotConfig cfg, int id, int world, int channel, int level) {
++        ThreadLocalRandom r = ThreadLocalRandom.current();
++        String name = newName(r);
++        if (name == null) {
++            return null;
++        }
++        Character chr = Character.getDefault(new BotClient(world, channel));
++        chr.getClient().setPlayer(chr);
++        setId(chr, id);
++        chr.setName(name);
++        chr.setWorld(world);
++        chr.setLevel(level);
++        int job = pickJob(level, r);
++        Job j = Job.getById(job);
++        chr.setJob(j != null ? j : Job.BEGINNER);
++        chr.toggleExpGain(); // bots keep the level they were given
++        giveLoginData(chr);
++
++        boolean female = r.nextBoolean();
++        chr.setGender(female ? 1 : 0);
++        chr.setSkinColor(SkinColor.getById(r.nextInt(10) < 8 ? r.nextInt(3) : r.nextInt(5)));
++        chr.setHair(pick(female ? cfg.hairFemale : cfg.hairMale, r));
++        chr.setFace(pick(female ? cfg.faceFemale : cfg.faceMale, r));
++
++        int weaponType = equip(chr, cfg, job, level, r);
++        int maxHp = 50 + level * (job / 100 == 1 ? 45 : job / 100 == 2 ? 18 : 26);
++        return new Built(chr, styleFor(weaponType), maxHp);
++    }
++
++    private static int pick(int[] a, ThreadLocalRandom r) {
++        return a[r.nextInt(a.length)];
++    }
++
++    /** Equips the bot and returns the weapon type it ended up with. */
++    private static int equip(Character chr, BotConfig cfg, int job, int level, ThreadLocalRandom r) {
++        int bit = classBit(job);
++        int[] wtypes = weaponTypes(job);
++
++        BotConfig.Gear weapon = choose(cfg, "weapon", bit, level, r, wtypes);
++        boolean overall = r.nextInt(3) == 0;
++        List<BotConfig.Gear> picks = new ArrayList<>();
++        if (weapon != null) {
++            picks.add(weapon);
++        }
++        addIfFound(picks, choose(cfg, "cap", bit, level, r, null));
++        if (overall) {
++            BotConfig.Gear o = choose(cfg, "overall", bit, level, r, null);
++            if (o != null) {
++                picks.add(o);
++            } else {
++                overall = false;
++            }
++        }
++        if (!overall) {
++            addIfFound(picks, choose(cfg, "top", bit, level, r, null));
++            addIfFound(picks, choose(cfg, "pants", bit, level, r, null));
++        }
++        addIfFound(picks, choose(cfg, "shoes", bit, level, r, null));
++        if (r.nextInt(4) != 0) {
++            addIfFound(picks, choose(cfg, "glove", bit, level, r, null));
++        }
++        if (level >= 20 && r.nextBoolean()) {
++            addIfFound(picks, choose(cfg, "cape", bit, level, r, null));
++        }
++        int wt = weapon != null ? weapon.weaponType() : 0;
++        boolean oneHanded = wt >= 130 && wt <= 133 || wt == 137;
++        if (oneHanded && (bit == 2 || bit == 16) && r.nextInt(3) != 0) {
++            addIfFound(picks, choose(cfg, "shield", bit, level, r, null));
++        }
++
++        ItemInformationProvider ii = ItemInformationProvider.getInstance();
++        for (BotConfig.Gear g : picks) {
++            try {
++                Item it = ii.getEquipById(g.id());
++                if (it instanceof Equip eq) {
++                    eq.setPosition((short) slotOf(g.slot()));
++                    chr.getInventory(InventoryType.EQUIPPED).addItemFromDB(eq);
++                }
++            } catch (Exception ignored) {
++                // an item the server can't load: the bot just goes without it
++            }
++        }
++        return wt;
++    }
++
++    private static void addIfFound(List<BotConfig.Gear> list, BotConfig.Gear g) {
++        if (g != null) {
++            list.add(g);
++        }
++    }
++
++    /** Random gear for the slot that the class can wear, preferring items within 25 levels of the bot. */
++    private static BotConfig.Gear choose(BotConfig cfg, String slot, int classBit, int level, ThreadLocalRandom r, int[] weaponTypes) {
++        List<BotConfig.Gear> near = new ArrayList<>();
++        List<BotConfig.Gear> any = new ArrayList<>();
++        for (BotConfig.Gear g : cfg.gear) {
++            if (!g.slot().equals(slot) || g.level() > level || (g.cls() & classBit) == 0) {
++                continue;
++            }
++            if (weaponTypes != null && !contains(weaponTypes, g.weaponType())) {
++                continue;
++            }
++            any.add(g);
++            if (g.level() >= level - 25) {
++                near.add(g);
++            }
++        }
++        List<BotConfig.Gear> from = !near.isEmpty() ? near : any;
++        return from.isEmpty() ? null : from.get(r.nextInt(from.size()));
++    }
++
++    private static boolean contains(int[] a, int v) {
++        for (int x : a) {
++            if (x == v) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /** For tests and the status endpoint. */
++    static Map<String, Object> describe(Character chr) {
++        return Map.of("id", chr.getId(), "name", chr.getName(), "level", chr.getLevel(), "job", chr.getJob().getId());
++    }
++}
+diff --git a/src/main/java/net/server/bots/BotManager.java b/src/main/java/net/server/bots/BotManager.java
+new file mode 100644
+index 000000000..f3f54124d
+--- /dev/null
++++ b/src/main/java/net/server/bots/BotManager.java
+@@ -0,0 +1,283 @@
++package net.server.bots;
++
++import client.Character;
++import net.server.Server;
++import net.server.channel.Channel;
++import net.server.world.World;
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++import server.TimerManager;
++import server.maps.Foothold;
++import server.maps.MapleMap;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.Iterator;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.ScheduledFuture;
++import java.util.concurrent.ThreadLocalRandom;
++import java.util.concurrent.atomic.AtomicInteger;
++
++/**
++ * Keeps the configured number of bots on each map of each channel and drives them.
++ * All bot work happens on two timer tasks guarded by this object's lock: a fast tick (movement,
++ * fighting, chat) and a slower reconcile (spawning, retiring and replacing bots).
++ */
++public final class BotManager {
++    private static final Logger log = LoggerFactory.getLogger(BotManager.class);
++    /** Bot character ids start here, far above anything the database hands out. */
++    public static final int ID_BASE = 1_900_000_000;
++    private static final long TICK_MS = 250;
++    private static final long RECONCILE_MS = 5_000;
++    private static final BotManager INSTANCE = new BotManager();
++
++    private final List<Bot> bots = new ArrayList<>();
++    private final Map<Integer, Platforms> platformCache = new ConcurrentHashMap<>();
++    private final AtomicInteger nextId = new AtomicInteger(ID_BASE);
++    private volatile BotConfig config;
++    private ScheduledFuture<?> tickTask;
++    private ScheduledFuture<?> reconcileTask;
++    private long lastTick;
++    private String lastError = "";
++
++    public static BotManager getInstance() {
++        return INSTANCE;
++    }
++
++    public static boolean isBot(Character chr) {
++        return chr != null && chr.getId() >= ID_BASE;
++    }
++
++    // ---------------------------------------------------------------- control
++
++    public synchronized void apply(BotConfig cfg) {
++        this.config = cfg;
++        if (!cfg.enabled) {
++            despawnAll();
++            stopTasks();
++            return;
++        }
++        // retire bots whose map plan changed shape (kind or level range); counts are fixed by reconcile
++        Map<Integer, BotConfig.MapPlan> plans = new HashMap<>();
++        for (BotConfig.MapPlan p : cfg.maps) {
++            plans.put(p.mapId(), p);
++        }
++        for (Iterator<Bot> it = bots.iterator(); it.hasNext(); ) {
++            Bot b = it.next();
++            BotConfig.MapPlan now = plans.get(b.mapId());
++            if (now == null || now.kind() != b.plan.kind() || b.chr.getLevel() < now.minLevel() || b.chr.getLevel() > now.maxLevel()) {
++                retire(b);
++                it.remove();
++            }
++        }
++        startTasks();
++    }
++
++    public synchronized void stop() {
++        if (config != null) {
++            config.enabled = false;
++        }
++        despawnAll();
++        stopTasks();
++    }
++
++    /** Despawns everyone; reconcile brings fresh bots back if enabled. */
++    public synchronized void respawnAll() {
++        despawnAll();
++    }
++
++    private void startTasks() {
++        if (tickTask == null) {
++            lastTick = System.currentTimeMillis();
++            tickTask = TimerManager.getInstance().register(this::tickSafe, TICK_MS, TICK_MS);
++        }
++        if (reconcileTask == null) {
++            reconcileTask = TimerManager.getInstance().register(this::reconcileSafe, RECONCILE_MS, 1_000);
++        }
++    }
++
++    private void stopTasks() {
++        if (tickTask != null) {
++            tickTask.cancel(false);
++            tickTask = null;
++        }
++        if (reconcileTask != null) {
++            reconcileTask.cancel(false);
++            reconcileTask = null;
++        }
++    }
++
++    private void despawnAll() {
++        for (Bot b : bots) {
++            retire(b);
++        }
++        bots.clear();
++    }
++
++    private void retire(Bot b) {
++        if (b.state != Bot.State.DEAD && b.state != Bot.State.GONE) {
++            b.leave();
++        }
++        b.state = Bot.State.GONE;
++        BotFactory.releaseName(b.name());
++    }
++
++    // ---------------------------------------------------------------- loops
++
++    private void tickSafe() {
++        try {
++            tick();
++        } catch (Throwable t) {
++            lastError = t.toString();
++            log.error("Bot tick failed", t);
++        }
++    }
++
++    private synchronized void tick() {
++        BotConfig cfg = config;
++        if (cfg == null || !cfg.enabled || !Server.getInstance().isOnline()) {
++            return;
++        }
++        long now = System.currentTimeMillis();
++        double dt = Math.min(1.0, (now - lastTick) / 1000.0);
++        lastTick = now;
++        for (Iterator<Bot> it = bots.iterator(); it.hasNext(); ) {
++            Bot b = it.next();
++            try {
++                b.tick(now, dt, cfg);
++            } catch (Throwable t) {
++                lastError = b.name() + ": " + t;
++                log.warn("Bot {} failed and was removed", b.name(), t);
++                retire(b);
++                it.remove();
++                continue;
++            }
++            if (b.state == Bot.State.GONE) {
++                retire(b);
++                it.remove();
++            }
++        }
++    }
++
++    private void reconcileSafe() {
++        try {
++            reconcile();
++        } catch (Throwable t) {
++            lastError = t.toString();
++            log.error("Bot reconcile failed", t);
++        }
++    }
++
++    private synchronized void reconcile() {
++        BotConfig cfg = config;
++        Server server = Server.getInstance();
++        if (cfg == null || !cfg.enabled || !server.isOnline()) {
++            return;
++        }
++        long now = System.currentTimeMillis();
++
++        // retire bots that reached the end of their session ("logged off")
++        for (Iterator<Bot> it = bots.iterator(); it.hasNext(); ) {
++            Bot b = it.next();
++            if (now >= b.expiresAt && b.state != Bot.State.DEAD) {
++                retire(b);
++                it.remove();
++            }
++        }
++
++        // count what we have per world/channel/map
++        Map<String, List<Bot>> have = new HashMap<>();
++        for (Bot b : bots) {
++            have.computeIfAbsent(key(b.world, b.channel, b.mapId()), k -> new ArrayList<>()).add(b);
++        }
++
++        int budget = cfg.spawnsPerCycle;
++        ThreadLocalRandom r = ThreadLocalRandom.current();
++        for (World w : server.getWorlds()) {
++            for (Channel ch : w.getChannels()) {
++                for (BotConfig.MapPlan plan : cfg.maps) {
++                    int want = cfg.desiredCount(plan, ch.getId());
++                    List<Bot> list = have.getOrDefault(key(w.getId(), ch.getId(), plan.mapId()), List.of());
++                    // too many: retire the extras
++                    for (int k = list.size() - 1; k >= want; k--) {
++                        Bot b = list.get(k);
++                        retire(b);
++                        bots.remove(b);
++                    }
++                    // too few: spawn a few per cycle so arrivals trickle in
++                    for (int k = list.size(); k < want && budget > 0; k++, budget--) {
++                        spawn(cfg, plan, w.getId(), ch, now, r);
++                    }
++                }
++            }
++        }
++    }
++
++    private void spawn(BotConfig cfg, BotConfig.MapPlan plan, int world, Channel ch, long now, ThreadLocalRandom r) {
++        MapleMap map;
++        try {
++            map = ch.getMapFactory().getMap(plan.mapId());
++        } catch (Exception e) {
++            map = null;
++        }
++        if (map == null) {
++            lastError = "map " + plan.mapId() + " could not be loaded";
++            return;
++        }
++        Platforms platforms = platformCache.computeIfAbsent(plan.mapId(), id -> platformsOf(ch.getMapFactory().getMap(id)));
++        // levels lean toward the middle of the range
++        int span = plan.maxLevel() - plan.minLevel();
++        int level = plan.minLevel() + (span <= 0 ? 0 : (r.nextInt(span + 1) + r.nextInt(span + 1)) / 2);
++        BotFactory.Built built = BotFactory.create(cfg, nextId.getAndIncrement(), world, ch.getId(), level);
++        if (built == null) {
++            lastError = "could not generate a free character name";
++            return;
++        }
++        Bot b = new Bot(built, plan, world, ch.getId(), now, cfg);
++        if (b.enter(map, platforms, now)) {
++            bots.add(b);
++        } else {
++            BotFactory.releaseName(b.name());
++            lastError = "map " + plan.mapId() + " has no walkable platform";
++        }
++    }
++
++    private static Platforms platformsOf(MapleMap map) {
++        List<Platforms.Seg> segs = new ArrayList<>();
++        for (Foothold f : map.getFootholds().getAllFootholds()) {
++            segs.add(new Platforms.Seg(f.getId(), f.getX1(), f.getY1(), f.getX2(), f.getY2(), f.getPrev(), f.getNext()));
++        }
++        return Platforms.build(segs);
++    }
++
++    private static String key(int world, int channel, int map) {
++        return world + "/" + channel + "/" + map;
++    }
++
++    // ---------------------------------------------------------------- status
++
++    public synchronized Map<String, Object> status() {
++        Map<String, Object> out = new HashMap<>();
++        BotConfig cfg = config;
++        out.put("enabled", cfg != null && cfg.enabled);
++        out.put("version", cfg != null ? cfg.version : 0);
++        out.put("total", bots.size());
++        out.put("lastError", lastError);
++        Map<String, Integer> perChannel = new HashMap<>();
++        Map<String, Integer> perMap = new HashMap<>();
++        List<Map<String, Object>> list = new ArrayList<>();
++        for (Bot b : bots) {
++            perChannel.merge(b.world + "-" + b.channel, 1, Integer::sum);
++            perMap.merge(String.valueOf(b.mapId()), 1, Integer::sum);
++            if (list.size() < 500) {
++                list.add(b.describe());
++            }
++        }
++        out.put("perChannel", perChannel);
++        out.put("perMap", perMap);
++        out.put("bots", list);
++        return out;
++    }
++}
+diff --git a/src/main/java/net/server/bots/Json.java b/src/main/java/net/server/bots/Json.java
+new file mode 100644
+index 000000000..e395e0ea0
+--- /dev/null
++++ b/src/main/java/net/server/bots/Json.java
+@@ -0,0 +1,229 @@
++package net.server.bots;
++
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++/** Minimal JSON reader (objects, arrays, strings, numbers, booleans, null). Cosmic has no JSON library. */
++public final class Json {
++    private final String s;
++    private int i;
++
++    private Json(String s) {
++        this.s = s;
++    }
++
++    public static Object parse(String text) {
++        Json j = new Json(text);
++        j.ws();
++        Object v = j.value();
++        j.ws();
++        if (j.i != j.s.length()) {
++            throw j.err("trailing characters");
++        }
++        return v;
++    }
++
++    private IllegalArgumentException err(String m) {
++        return new IllegalArgumentException("invalid JSON at " + i + ": " + m);
++    }
++
++    private void ws() {
++        while (i < s.length() && Character.isWhitespace(s.charAt(i))) {
++            i++;
++        }
++    }
++
++    private Object value() {
++        if (i >= s.length()) {
++            throw err("unexpected end");
++        }
++        char c = s.charAt(i);
++        switch (c) {
++            case '{':
++                return object();
++            case '[':
++                return array();
++            case '"':
++                return string();
++            case 't':
++                expect("true");
++                return Boolean.TRUE;
++            case 'f':
++                expect("false");
++                return Boolean.FALSE;
++            case 'n':
++                expect("null");
++                return null;
++            default:
++                return number();
++        }
++    }
++
++    private void expect(String word) {
++        if (!s.startsWith(word, i)) {
++            throw err("expected " + word);
++        }
++        i += word.length();
++    }
++
++    private Map<String, Object> object() {
++        Map<String, Object> m = new LinkedHashMap<>();
++        i++;
++        ws();
++        if (peek('}')) {
++            i++;
++            return m;
++        }
++        while (true) {
++            ws();
++            if (!peek('"')) {
++                throw err("expected key");
++            }
++            String k = string();
++            ws();
++            if (!peek(':')) {
++                throw err("expected :");
++            }
++            i++;
++            ws();
++            m.put(k, value());
++            ws();
++            if (peek(',')) {
++                i++;
++                continue;
++            }
++            if (peek('}')) {
++                i++;
++                return m;
++            }
++            throw err("expected , or }");
++        }
++    }
++
++    private List<Object> array() {
++        List<Object> a = new ArrayList<>();
++        i++;
++        ws();
++        if (peek(']')) {
++            i++;
++            return a;
++        }
++        while (true) {
++            ws();
++            a.add(value());
++            ws();
++            if (peek(',')) {
++                i++;
++                continue;
++            }
++            if (peek(']')) {
++                i++;
++                return a;
++            }
++            throw err("expected , or ]");
++        }
++    }
++
++    private boolean peek(char c) {
++        return i < s.length() && s.charAt(i) == c;
++    }
++
++    private String string() {
++        StringBuilder b = new StringBuilder();
++        i++; // opening quote
++        while (i < s.length()) {
++            char c = s.charAt(i++);
++            if (c == '"') {
++                return b.toString();
++            }
++            if (c == '\\') {
++                if (i >= s.length()) {
++                    break;
++                }
++                char e = s.charAt(i++);
++                switch (e) {
++                    case 'n' -> b.append('\n');
++                    case 't' -> b.append('\t');
++                    case 'r' -> b.append('\r');
++                    case 'b' -> b.append('\b');
++                    case 'f' -> b.append('\f');
++                    case 'u' -> {
++                        if (i + 4 > s.length()) {
++                            throw err("bad unicode escape");
++                        }
++                        b.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
++                        i += 4;
++                    }
++                    default -> b.append(e);
++                }
++            } else {
++                b.append(c);
++            }
++        }
++        throw err("unterminated string");
++    }
++
++    private Double number() {
++        int start = i;
++        while (i < s.length() && "+-0123456789.eE".indexOf(s.charAt(i)) >= 0) {
++            i++;
++        }
++        if (start == i) {
++            throw err("unexpected character");
++        }
++        try {
++            return Double.parseDouble(s.substring(start, i));
++        } catch (NumberFormatException e) {
++            throw err("bad number");
++        }
++    }
++
++    // ---------------------------------------------------------------- typed helpers
++
++    @SuppressWarnings("unchecked")
++    static Map<String, Object> obj(Object o) {
++        return o instanceof Map ? (Map<String, Object>) o : Map.of();
++    }
++
++    @SuppressWarnings("unchecked")
++    static List<Object> arr(Object o) {
++        return o instanceof List ? (List<Object>) o : List.of();
++    }
++
++    static int num(Object o, int def) {
++        return o instanceof Number n ? n.intValue() : def;
++    }
++
++    static double dbl(Object o, double def) {
++        return o instanceof Number n ? n.doubleValue() : def;
++    }
++
++    static boolean bool(Object o, boolean def) {
++        return o instanceof Boolean b ? b : def;
++    }
++
++    static String str(Object o, String def) {
++        return o instanceof String x ? x : def;
++    }
++
++    static int[] ints(Object o) {
++        List<Object> a = arr(o);
++        int[] out = new int[a.size()];
++        for (int k = 0; k < out.length; k++) {
++            out[k] = num(a.get(k), 0);
++        }
++        return out;
++    }
++
++    static List<String> strings(Object o) {
++        List<String> out = new ArrayList<>();
++        for (Object x : arr(o)) {
++            if (x instanceof String t && !t.isBlank()) {
++                out.add(t);
++            }
++        }
++        return out;
++    }
++}
+diff --git a/src/main/java/net/server/bots/Platforms.java b/src/main/java/net/server/bots/Platforms.java
+new file mode 100644
+index 000000000..169e2e6e9
+--- /dev/null
++++ b/src/main/java/net/server/bots/Platforms.java
+@@ -0,0 +1,171 @@
++package net.server.bots;
++
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.List;
++import java.util.Map;
++import java.util.Set;
++
++/**
++ * Walkable platforms of a map, built from its footholds.
++ * <p>
++ * A platform ("chain") is a run of connected floor footholds a character can walk along without
++ * jumping: every foothold goes left to right (x1 &lt; x2), is not too steep, and starts where the previous
++ * one ended. Walls (x1 == x2) and undersides (x1 &gt; x2) end a chain.
++ * <p>
++ * Pure Java on purpose (no Cosmic types) so it can be unit tested against real map data.
++ */
++public final class Platforms {
++    /** Steeper than this (dy/dx) and a character can't walk it. */
++    private static final double MAX_SLOPE = 1.2;
++
++    public record Seg(int id, int x1, int y1, int x2, int y2, int prev, int next) {
++        boolean isFloor() {
++            return x1 < x2 && Math.abs((double) (y2 - y1) / (x2 - x1)) <= MAX_SLOPE;
++        }
++
++        double yAt(double x) {
++            return y1 + (double) (y2 - y1) * (x - x1) / (x2 - x1);
++        }
++    }
++
++    public static final class Chain {
++        private final List<Seg> segs; // left to right
++        public final int minX;
++        public final int maxX;
++
++        Chain(List<Seg> segs) {
++            this.segs = List.copyOf(segs);
++            this.minX = segs.get(0).x1();
++            this.maxX = segs.get(segs.size() - 1).x2();
++        }
++
++        public int length() {
++            return maxX - minX;
++        }
++
++        public List<Seg> segments() {
++            return segs;
++        }
++
++        /** The foothold under x (clamped to the chain). */
++        public Seg segAt(double x) {
++            for (Seg s : segs) {
++                if (x <= s.x2()) {
++                    return s;
++                }
++            }
++            return segs.get(segs.size() - 1);
++        }
++
++        /** Ground height at x (clamped to the chain). */
++        public int yAt(double x) {
++            double cx = Math.max(minX, Math.min(maxX, x));
++            return (int) Math.round(segAt(cx).yAt(cx));
++        }
++
++        /** Whether a point (e.g. a monster or an item) stands on this chain. */
++        public boolean holds(int x, int y, int tolerance) {
++            return x >= minX && x <= maxX && Math.abs(yAt(x) - y) <= tolerance;
++        }
++
++        /** The walkable x range, kept a little away from the edges. */
++        public int safeMin() {
++            return minX + Math.min(15, length() / 6);
++        }
++
++        public int safeMax() {
++            return maxX - Math.min(15, length() / 6);
++        }
++    }
++
++    private final List<Chain> chains;
++
++    private Platforms(List<Chain> chains) {
++        this.chains = chains;
++    }
++
++    public List<Chain> chains() {
++        return chains;
++    }
++
++    /** Chains at least {@code minLength} pixels long, longest first. */
++    public List<Chain> walkable(int minLength) {
++        List<Chain> out = new ArrayList<>();
++        for (Chain c : chains) {
++            if (c.length() >= minLength) {
++                out.add(c);
++            }
++        }
++        out.sort(Comparator.comparingInt(Chain::length).reversed());
++        return out;
++    }
++
++    /** The chain a point stands on, or null. Prefers the closest surface at or below the point. */
++    public Chain chainAt(int x, int y, int tolerance) {
++        Chain best = null;
++        int bestDy = Integer.MAX_VALUE;
++        for (Chain c : chains) {
++            if (x < c.minX || x > c.maxX) {
++                continue;
++            }
++            int dy = Math.abs(c.yAt(x) - y);
++            if (dy <= tolerance && dy < bestDy) {
++                best = c;
++                bestDy = dy;
++            }
++        }
++        return best;
++    }
++
++    public static Platforms build(List<Seg> all) {
++        Map<Integer, Seg> byId = new HashMap<>();
++        for (Seg s : all) {
++            byId.put(s.id(), s);
++        }
++        Set<Integer> used = new HashSet<>();
++        List<Chain> chains = new ArrayList<>();
++
++        List<Seg> floors = new ArrayList<>();
++        for (Seg s : all) {
++            if (s.isFloor()) {
++                floors.add(s);
++            }
++        }
++        floors.sort(Comparator.comparingInt(Seg::x1));
++
++        for (Seg start : floors) {
++            if (used.contains(start.id())) {
++                continue;
++            }
++            // walk left to the beginning of this run
++            Seg head = start;
++            Set<Integer> guard = new HashSet<>();
++            while (guard.add(head.id())) {
++                Seg prev = byId.get(head.prev());
++                if (prev == null || !prev.isFloor() || used.contains(prev.id()) || prev.x2() != head.x1() || prev.y2() != head.y1()) {
++                    break;
++                }
++                head = prev;
++            }
++            // then collect rightwards
++            List<Seg> run = new ArrayList<>();
++            Seg cur = head;
++            while (cur != null && !used.contains(cur.id())) {
++                run.add(cur);
++                used.add(cur.id());
++                Seg next = byId.get(cur.next());
++                if (next == null || !next.isFloor() || next.x1() != cur.x2() || next.y1() != cur.y2()) {
++                    break;
++                }
++                cur = next;
++            }
++            if (!run.isEmpty()) {
++                chains.add(new Chain(run));
++            }
++        }
++        return new Platforms(chains);
++    }
++}
+diff --git a/src/main/java/server/life/Monster.java b/src/main/java/server/life/Monster.java
+index e3ad4bf5b..ebca1d500 100644
+--- a/src/main/java/server/life/Monster.java
++++ b/src/main/java/server/life/Monster.java
+@@ -1841,7 +1841,7 @@ public class Monster extends AbstractLoadedLife {
+         Character newControllerWithPuppet = null;
+ 
+         for (Character chr : getMap().getAllPlayers()) {
+-            if (!chr.isHidden()) {
++            if (!chr.isHidden() && chr.isLoggedinWorld()) {   // server-side bots are never logged in and can't control monsters
+                 int ctrlMonsSize = chr.getNumControlledMonsters();
+ 
+                 if (isCharacterPuppetInVicinity(chr)) {
+@@ -1910,6 +1910,9 @@ public class Monster extends AbstractLoadedLife {
+                 if (prevController == newController) {
+                     return;
+                 }
++                if (newController != null && !newController.isLoggedinWorld()) {
++                    return; // keep the current controller rather than handing control to a character with no client (bots)
++                }
+ 
+                 aggroRemoveController();
+                 if (!(newController != null && newController.isLoggedinWorld() && newController.getMap() == this.getMap())) {
+@@ -2072,6 +2075,9 @@ public class Monster extends AbstractLoadedLife {
+      * target update for the attacker shortly.
+      */
+     public void aggroMonsterDamage(Character attacker, int damage) {
++        if (!attacker.isLoggedinWorld()) {
++            return; // bots don't take part in aggro: monster control stays with real players
++        }
+         MonsterAggroCoordinator mmac = this.getMapAggroCoordinator();
+         mmac.addAggroDamage(this, attacker.getId(), damage);
+ 
+diff --git a/src/main/java/server/maps/FootholdTree.java b/src/main/java/server/maps/FootholdTree.java
+index 79bf2db71..0e69281a6 100644
+--- a/src/main/java/server/maps/FootholdTree.java
++++ b/src/main/java/server/maps/FootholdTree.java
+@@ -149,6 +149,23 @@ public class FootholdTree {
+         return null;
+     }
+ 
++    /** Every foothold in this tree (used by server-side bots to find walkable platforms). */
++    public List<Foothold> getAllFootholds() {
++        List<Foothold> out = new LinkedList<>();
++        collectFootholds(out);
++        return out;
++    }
++
++    private void collectFootholds(List<Foothold> out) {
++        out.addAll(footholds);
++        if (nw != null) {
++            nw.collectFootholds(out);
++            ne.collectFootholds(out);
++            sw.collectFootholds(out);
++            se.collectFootholds(out);
++        }
++    }
++
+     public Foothold findWall(Point p1, Point p2) {
+         if (p1.y != p2.y) {
+             throw new IllegalArgumentException();
+diff --git a/src/main/java/server/maps/MapleMap.java b/src/main/java/server/maps/MapleMap.java
+index 9ab159af1..ab78b639c 100644
+--- a/src/main/java/server/maps/MapleMap.java
++++ b/src/main/java/server/maps/MapleMap.java
+@@ -2597,6 +2597,46 @@ public class MapleMap {
+     }
+     */
+ 
++    /**
++     * Places a server-controlled bot (see net.server.bots) on the map. Unlike addPlayer this runs no map
++     * scripts, timers or per-player setup: other players just see the character appear.
++     */
++    public void addBot(Character chr) {
++        int chrSize;
++        chrWLock.lock();
++        try {
++            characters.add(chr);
++            chrSize = characters.size();
++            itemMonitorTimeout = 1;
++        } finally {
++            chrWLock.unlock();
++        }
++        chr.setMapId(mapid);
++        if (chrSize == 1 && !hasItemMonitor()) {
++            startItemMonitor();
++            aggroMonitor.startAggroCoordinator();
++        }
++        objectWLock.lock();
++        try {
++            this.mapobjects.put(chr.getObjectId(), chr);
++        } finally {
++            objectWLock.unlock();
++        }
++        broadcastSpawnPlayerMapObjectMessage(chr, chr, true);
++    }
++
++    /** Removes a bot placed with addBot. */
++    public void removeBot(Character chr) {
++        chrWLock.lock();
++        try {
++            characters.remove(chr);
++        } finally {
++            chrWLock.unlock();
++        }
++        removeMapObject(chr.getObjectId());
++        broadcastMessage(PacketCreator.removePlayerFromMap(chr.getId()));
++    }
++
+     public void addPlayerPuppet(Character player) {
+         for (Monster mm : this.getAllMonsters()) {
+             mm.aggroAddPuppet(player);

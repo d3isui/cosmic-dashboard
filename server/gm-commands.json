@@ -1,0 +1,749 @@
+[
+{
+"level": 0,
+"commands": [
+{
+"name": "help",
+"desc": "Show available commands."
+},
+{
+"name": "commands",
+"desc": "Show available commands."
+},
+{
+"name": "droplimit",
+"desc": "Check drop limit of current map."
+},
+{
+"name": "time",
+"desc": "Show current server time."
+},
+{
+"name": "credits",
+"desc": "Show credits. These people made the server possible."
+},
+{
+"name": "uptime",
+"desc": "Show server online time."
+},
+{
+"name": "gacha",
+"desc": "Show gachapon rewards."
+},
+{
+"name": "dispose",
+"desc": "Dispose to fix NPC chat."
+},
+{
+"name": "changel",
+"desc": "Change language settings."
+},
+{
+"name": "equiplv",
+"desc": "Show levels of all equipped items."
+},
+{
+"name": "showrates",
+"desc": "Show all world/character rates."
+},
+{
+"name": "rates",
+"desc": "Show your rates."
+},
+{
+"name": "online",
+"desc": "Show all online players."
+},
+{
+"name": "gm",
+"desc": "Send a message to the game masters."
+},
+{
+"name": "reportbug",
+"desc": "Send in a bug report."
+},
+{
+"name": "points",
+"desc": "Show point total."
+},
+{
+"name": "joinevent",
+"desc": "Join active event."
+},
+{
+"name": "leaveevent",
+"desc": "Leave active event."
+},
+{
+"name": "ranks",
+"desc": "Show player rankings."
+},
+{
+"name": "str",
+"desc": "Assign AP into STR."
+},
+{
+"name": "dex",
+"desc": "Assign AP into DEX."
+},
+{
+"name": "int",
+"desc": "Assign AP into INT."
+},
+{
+"name": "luk",
+"desc": "Assign AP into LUK."
+},
+{
+"name": "enableauth",
+"desc": "Enable PIC code by resetting the cooldown."
+},
+{
+"name": "toggleexp",
+"desc": "Toggle enable/disable all exp gain."
+},
+{
+"name": "mylawn",
+"desc": "Claim ownership of the current map."
+},
+{
+"name": "bosshp",
+"desc": "Show HP of bosses on current map."
+},
+{
+"name": "mobhp",
+"desc": "Show HP of mobs on current map."
+}
+]
+},
+{
+"level": 1,
+"commands": [
+{
+"name": "whatdropsfrom",
+"desc": "Show what items drop from a mob."
+},
+{
+"name": "whodrops",
+"desc": "Show what drops an item."
+},
+{
+"name": "buffme",
+"desc": "Activate GM buffs on self."
+},
+{
+"name": "goto",
+"desc": "Warp to a predefined map."
+}
+]
+},
+{
+"level": 2,
+"commands": [
+{
+"name": "recharge",
+"desc": "Recharge and refill all USE items."
+},
+{
+"name": "whereami",
+"desc": "Show info about objects on current map."
+},
+{
+"name": "hide",
+"desc": "Hide from players."
+},
+{
+"name": "unhide",
+"desc": "Toggle Hide."
+},
+{
+"name": "sp",
+"desc": "Set available SP."
+},
+{
+"name": "ap",
+"desc": "Set available AP."
+},
+{
+"name": "empowerme",
+"desc": "Activate all useful buffs."
+},
+{
+"name": "buffmap",
+"desc": "Give GM buffs to the whole map."
+},
+{
+"name": "buff",
+"desc": "Activate a buff."
+},
+{
+"name": "bomb",
+"desc": "Bomb a player, dealing damage."
+},
+{
+"name": "dc",
+"desc": "Disconnect a player."
+},
+{
+"name": "cleardrops",
+"desc": "Clear drops by player."
+},
+{
+"name": "clearslot",
+"desc": "Clear all items in an inventory tab."
+},
+{
+"name": "clearsavelocs",
+"desc": "Clear saved locations for a player."
+},
+{
+"name": "warp",
+"desc": "Warp to a map."
+},
+{
+"name": "warphere",
+"desc": "Move a player to your location."
+},
+{
+"name": "summon",
+"desc": "Move a player to your location."
+},
+{
+"name": "warpto",
+"desc": "Warp to a player."
+},
+{
+"name": "reach",
+"desc": "Warp to a player."
+},
+{
+"name": "follow",
+"desc": "Warp to a player."
+},
+{
+"name": "gmshop",
+"desc": "Open the GM shop."
+},
+{
+"name": "heal",
+"desc": "Fully heal your HP/MP."
+},
+{
+"name": "item",
+"desc": "Spawn an item into your inventory."
+},
+{
+"name": "drop",
+"desc": "Spawn an item onto the ground."
+},
+{
+"name": "level",
+"desc": "Set your level."
+},
+{
+"name": "levelpro",
+"desc": "Set your level, one by one."
+},
+{
+"name": "setslot",
+"desc": "Set amount of inventory slots in all tabs."
+},
+{
+"name": "setstat",
+"desc": "Set all primary stats to new value."
+},
+{
+"name": "maxstat",
+"desc": "Max out all character stats."
+},
+{
+"name": "maxskill",
+"desc": "Max out all job skills."
+},
+{
+"name": "resetskill",
+"desc": "Set all skill levels to 0."
+},
+{
+"name": "search",
+"desc": "Search String.wz."
+},
+{
+"name": "jail",
+"desc": "Move a player to the jail."
+},
+{
+"name": "unjail",
+"desc": "Free a player from jail."
+},
+{
+"name": "job",
+"desc": "Change job of a player."
+},
+{
+"name": "unbug",
+"desc": "Unbug self."
+},
+{
+"name": "id",
+"desc": "Search in handbook."
+},
+{
+"name": "gachalist",
+"desc": "Show gachapon rewards."
+},
+{
+"name": "loot",
+"desc": "Loots all items that belong to you."
+},
+{
+"name": "mobskill",
+"desc": "Apply a mob skill to all mobs on the map. Args: <mob skill id> <skill level>"
+}
+]
+},
+{
+"level": 3,
+"commands": [
+{
+"name": "debuff",
+"desc": "Put a debuff on all nearby players."
+},
+{
+"name": "fly",
+"desc": "Enable/disable fly feature."
+},
+{
+"name": "spawn",
+"desc": "Spawn mob(s) on your location."
+},
+{
+"name": "mutemap",
+"desc": "Toggle mute players in the map."
+},
+{
+"name": "checkdmg",
+"desc": "Show stats and damage of a player."
+},
+{
+"name": "inmap",
+"desc": "Show all players in the map."
+},
+{
+"name": "reloadevents",
+"desc": "Reload all event data."
+},
+{
+"name": "reloaddrops",
+"desc": "Reload all drop data."
+},
+{
+"name": "reloadportals",
+"desc": "Reload all portal scripts."
+},
+{
+"name": "reloadmap",
+"desc": "Reload the map."
+},
+{
+"name": "reloadshops",
+"desc": "Reload popup shops and NPC shops."
+},
+{
+"name": "hpmp",
+"desc": "Set HP/MP of a player."
+},
+{
+"name": "maxhpmp",
+"desc": "Set base HP/MP of a player."
+},
+{
+"name": "music",
+"desc": "Play a song."
+},
+{
+"name": "monitor",
+"desc": "Toggle monitored packet logging of a character."
+},
+{
+"name": "monitors",
+"desc": "Show all characters being monitored for packet logging"
+},
+{
+"name": "ignore",
+"desc": "Toggle ignore a character from auto-ban alerts."
+},
+{
+"name": "ignored",
+"desc": "Show all characters being ignored in auto-ban alerts."
+},
+{
+"name": "pos",
+"desc": "Show current position and foothold."
+},
+{
+"name": "togglecoupon",
+"desc": "Toggle enable/disable a coupon."
+},
+{
+"name": "togglewhitechat",
+"desc": "Toggle white GM chat."
+},
+{
+"name": "fame",
+"desc": "Set new fame value of a player."
+},
+{
+"name": "givenx",
+"desc": "Give NX to a player."
+},
+{
+"name": "givevp",
+"desc": "Give vote points to a player."
+},
+{
+"name": "givems",
+"desc": "Give mesos to a player."
+},
+{
+"name": "giverp",
+"desc": "Give reward points to a player."
+},
+{
+"name": "expeds",
+"desc": "Show all ongoing boss expeditions."
+},
+{
+"name": "kill",
+"desc": "Kill a player."
+},
+{
+"name": "seed",
+"desc": "Drop all seeds inside Henesys PQ."
+},
+{
+"name": "maxenergy",
+"desc": "Set dojo energy to max value."
+},
+{
+"name": "killall",
+"desc": "Kill all mobs in the map."
+},
+{
+"name": "notice",
+"desc": "Send a blue message to everyone on the server."
+},
+{
+"name": "rip",
+"desc": "Send a RIP notice."
+},
+{
+"name": "openportal",
+"desc": "Open a portal on the map."
+},
+{
+"name": "closeportal",
+"desc": "Close a portal."
+},
+{
+"name": "pe",
+"desc": "Handle synthesized packets from file, and handle them as if sent from a client"
+},
+{
+"name": "startevent",
+"desc": "Start an event on current map."
+},
+{
+"name": "endevent",
+"desc": "Close entry for ongoing event."
+},
+{
+"name": "startmapevent",
+"desc": "Start a \"classic\" event on current map."
+},
+{
+"name": "stopmapevent",
+"desc": "Stop ongoing \"classic\" event."
+},
+{
+"name": "online2",
+"desc": "Show all online players."
+},
+{
+"name": "ban",
+"desc": "Ban a player."
+},
+{
+"name": "unban",
+"desc": "Unban a player."
+},
+{
+"name": "healmap",
+"desc": "Heal all HP/MP of all players in the map."
+},
+{
+"name": "healperson",
+"desc": "Heal all HP/MP of a player."
+},
+{
+"name": "hurt",
+"desc": "Nearly kill a player."
+},
+{
+"name": "killmap",
+"desc": "Kill all players in the map."
+},
+{
+"name": "night",
+"desc": "Set sky background to black."
+},
+{
+"name": "npc",
+"desc": "Spawn an NPC on your location."
+},
+{
+"name": "face",
+"desc": "Change face of a player."
+},
+{
+"name": "hair",
+"desc": "Change hair of a player."
+},
+{
+"name": "startquest",
+"desc": "Start a quest."
+},
+{
+"name": "completequest",
+"desc": "Complete an active quest."
+},
+{
+"name": "resetquest",
+"desc": "Reset a completed quest."
+},
+{
+"name": "timer",
+"desc": "Set timer on a player in current map."
+},
+{
+"name": "timermap",
+"desc": "Set timer on all players in current map."
+},
+{
+"name": "timerall",
+"desc": "Set a server wide timer."
+},
+{
+"name": "warpmap",
+"desc": "Warp all characters on current map to a new map."
+},
+{
+"name": "warparea",
+"desc": "Warp all nearby players to a new map."
+}
+]
+},
+{
+"level": 4,
+"commands": [
+{
+"name": "servermessage",
+"desc": "Set scrolling server message."
+},
+{
+"name": "proitem",
+"desc": "Spawn an item with custom stats."
+},
+{
+"name": "seteqstat",
+"desc": "Set stats of all equips in inventory."
+},
+{
+"name": "exprate",
+"desc": "Set world exp rate."
+},
+{
+"name": "mesorate",
+"desc": "Set world meso rate."
+},
+{
+"name": "droprate",
+"desc": "Set world drop rate."
+},
+{
+"name": "bossdroprate",
+"desc": "Set world boss drop rate."
+},
+{
+"name": "questrate",
+"desc": "Set world quest rate."
+},
+{
+"name": "travelrate",
+"desc": "Set world travel rate."
+},
+{
+"name": "fishrate",
+"desc": "Set fishing rate."
+},
+{
+"name": "itemvac",
+"desc": "Loot all drops on the map."
+},
+{
+"name": "forcevac",
+"desc": "Loot all drops on the map."
+},
+{
+"name": "zakum",
+"desc": "Spawn Zakum on your location."
+},
+{
+"name": "horntail",
+"desc": "Spawn Horntail on your location."
+},
+{
+"name": "pinkbean",
+"desc": "Spawn Pink Bean on your location."
+},
+{
+"name": "pap",
+"desc": "Spawn Papulatus on your location."
+},
+{
+"name": "pianus",
+"desc": "Spawn Pianus (R) on your location."
+},
+{
+"name": "cake",
+"desc": "Spawn Cake boss with specified HP."
+},
+{
+"name": "playernpc",
+"desc": "Spawn a player NPC of an online player."
+},
+{
+"name": "playernpcremove",
+"desc": "Remove a \"lv 200\" player NPC."
+},
+{
+"name": "pnpc",
+"desc": "Spawn a permanent NPC on your location."
+},
+{
+"name": "pnpcremove",
+"desc": "Remove a permanent NPC on the map."
+},
+{
+"name": "pmob",
+"desc": "Spawn a permanent mob on your location."
+},
+{
+"name": "pmobremove",
+"desc": "Remove all permanent mobs of the same type on the map."
+}
+]
+},
+{
+"level": 5,
+"commands": [
+{
+"name": "debug",
+"desc": "Show a debug message."
+},
+{
+"name": "set",
+"desc": "Store value in an array, for testing."
+},
+{
+"name": "showpackets",
+"desc": "Toggle show received packets in console."
+},
+{
+"name": "showmovelife",
+"desc": "Toggle show move life in console."
+},
+{
+"name": "showsessions",
+"desc": "Show online sessions."
+},
+{
+"name": "iplist",
+"desc": "Show IP of all players."
+}
+]
+},
+{
+"level": 6,
+"commands": [
+{
+"name": "setgmlevel",
+"desc": "Set GM level of a player."
+},
+{
+"name": "warpworld",
+"desc": "Warp to a different world."
+},
+{
+"name": "saveall",
+"desc": "Save all characters."
+},
+{
+"name": "dcall",
+"desc": "Disconnect all players (online or logged in)."
+},
+{
+"name": "mapplayers",
+"desc": "Show all players on the map."
+},
+{
+"name": "getacc",
+"desc": "Show account name of an online player."
+},
+{
+"name": "shutdown",
+"desc": "Shut down the server."
+},
+{
+"name": "clearquestcache",
+"desc": "Clear all quest cache."
+},
+{
+"name": "clearquest",
+"desc": "Clear cache of a quest."
+},
+{
+"name": "supplyratecoupon",
+"desc": "Set availability of coupons in Cash Shop."
+},
+{
+"name": "spawnallpnpcs",
+"desc": "Spawn player NPCs of all existing players."
+},
+{
+"name": "eraseallpnpcs",
+"desc": "Remove all player NPCs."
+},
+{
+"name": "addchannel",
+"desc": "Add a new channel to a world."
+},
+{
+"name": "addworld",
+"desc": "Add a new world."
+},
+{
+"name": "removechannel",
+"desc": "Remove channel from a world."
+},
+{
+"name": "removeworld",
+"desc": "Remove a world."
+},
+{
+"name": "devtest",
+"desc": "Runs devtest.js. Developer utility - test stuff without restarting the server."
+}
+]
+}
+]

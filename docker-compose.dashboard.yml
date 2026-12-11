@@ -1,0 +1,47 @@
+# Adds the dashboard to Cosmic's own docker-compose.yml without editing it.
+#
+# From your Cosmic folder (this repo cloned into ./dashboard), either run:
+#   docker compose -f docker-compose.yml -f dashboard/docker-compose.dashboard.yml up -d
+# or put this line in Cosmic's .env and use plain `docker compose` commands:
+#   COMPOSE_FILE=docker-compose.yml:dashboard/docker-compose.dashboard.yml
+#
+# Paths below are relative to the Cosmic folder (the first compose file's folder).
+
+services:
+  maplestory:
+    # Lets a scheduled restart from the dashboard bring the server back up.
+    restart: unless-stopped
+    environment:
+      # Turns on the admin API added by server-patch/cosmic-admin-api.patch.
+      # It listens on the compose network only; port 8585 is not published to the host.
+      ADMIN_API_TOKEN: "${ADMIN_API_TOKEN:?Set ADMIN_API_TOKEN in .env (see dashboard/.env.example)}"
+      ADMIN_API_BIND: "0.0.0.0"
+      ADMIN_API_PORT: "8585"
+
+  dashboard:
+    build: ./dashboard
+    restart: unless-stopped
+    depends_on:
+      - db
+    ports:
+      # Defaults to every interface so you can reach it from your LAN.
+      # Set DASHBOARD_BIND=127.0.0.1 in .env to allow this machine only.
+      - "${DASHBOARD_BIND:-0.0.0.0}:${DASHBOARD_PORT:-8080}:8080"
+    environment:
+      DASHBOARD_PASSWORD: "${DASHBOARD_PASSWORD:?Set DASHBOARD_PASSWORD in .env (see dashboard/.env.example)}"
+      ADMIN_API_TOKEN: "${ADMIN_API_TOKEN}"
+      ADMIN_API_URL: "http://maplestory:8585"
+      SERVER_HOST: "maplestory"
+      SERVER_SERVICE: "maplestory"
+      DB_HOST: "db"
+      DB_PORT: "3306"
+      DB_USER: "root"
+      DB_PASS: "${DB_PASS:-maple99444}"
+      DB_NAME: "cosmic"
+    volumes:
+      - ./config.yaml:/server/config.yaml
+      - ./wz:/server/wz:ro
+      - ./scripts:/server/scripts:ro
+      - ./dashboard/data:/data
+      # Start/stop/restart and logs. Anyone signed in to the dashboard can control Docker on this host.
+      - /var/run/docker.sock:/var/run/docker.sock

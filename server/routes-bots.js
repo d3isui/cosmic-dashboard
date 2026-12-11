@@ -1,0 +1,296 @@
+'use strict';
+// Playerbots: settings, plan generation from the game index, and pushing the plan to the game server.
+
+const fs = require('fs');
+const path = require('path');
+const cfg = require('./config');
+const S = require('./services');
+const search = require('./search');
+const conf = require('./configfile');
+
+const FILE = path.join(cfg.dataDir, 'bots.json');
+
+// Towns bots hang out in, with the level range of players you'd usually see there.
+const TOWNS = [
+  [100000000, 'Henesys', 1, 60, 10], [101000000, 'Ellinia', 1, 60, 6], [102000000, 'Perion', 1, 60, 6], [103000000, 'Kerning City', 1, 60, 6],
+  [104000000, 'Lith Harbor', 1, 40, 5], [105040300, 'Sleepywood', 20, 80, 4], [120000000, 'Nautilus Harbor', 10, 70, 4],
+  [200000000, 'Orbis', 30, 90, 6], [211000000, 'El Nath', 35, 120, 6], [220000000, 'Ludibrium', 30, 100, 7], [221000000, 'Omega Sector', 50, 90, 3],
+  [222000000, 'Korean Folk Town', 30, 80, 3], [230000000, 'Aquarium', 45, 110, 4], [240000000, 'Leafre', 80, 200, 6], [250000000, 'Mu Lung', 50, 120, 4],
+  [251000000, 'Herb Town', 50, 120, 3], [260000000, 'Ariant', 40, 90, 3], [261000000, 'Magatia', 60, 120, 3], [270000000, 'Temple of Time', 100, 200, 3],
+  [910000000, 'Free Market', 10, 200, 12], [680000000, 'Amoria', 20, 80, 3], [600000000, 'New Leaf City', 30, 100, 4], [800000000, 'Mushroom Shrine', 20, 70, 3],
+  [801000000, 'Showa Town', 30, 90, 3], [540000000, 'Singapore', 30, 100, 3], [1000000, 'Amherst', 1, 10, 3],
+];
+const REGIONS_DEFAULT = ['maple', 'victoria', 'ossyria', 'elin', 'weddingGL', 'MasteriaGL', 'jp', 'singapore'];
+const SKIP_STREETS = /Premium Road|Party Quest|Construction Site|Mu Lung Dojo|Event|Hidden Street : .*(Room|Quest)/i;
+
+const DEFAULT_CHAT = {
+  town: [
+    'anyone selling pots?', 'lf party kpq', 'lol', 'gm pls', 'omg lag', 'selling ilbis 3m', 'buying wbs', 'how do i get to sleepywood',
+    'where do i 2nd job', 'brb food', '^_^', 'nice hat', 'its so crowded here', 'any1 wanna trade', 'free mesos? jk', 'gg',
+    'whats the best training spot for lv 30', 'cc pls', 'does anyone have a magic rock', 'zakum run anyone?', 'hi', 'hello!', 'xD',
+  ],
+  grind: ['ugh', 'almost lvl', 'nice drop', 'ks much', 'this map is good exp', 'pots running low', 'lag...', 'ding soon', 'one more lvl', 'lol'],
+};
+const DEFAULT_BEHAVIOR = {
+  fight: true, lootChance: 0.35, sitChance: 0.25, chatMinSec: 40, chatMaxSec: 180, respawnMinSec: 6, respawnMaxSec: 20,
+  lifetimeMinMin: 20, lifetimeMaxMin: 90, spawnsPerCycle: 4,
+};
+
+// ---------------------------------------------------------------- candidates from the game index
+function mapLevels(m) {
+  const idx = search.idx();
+  const mobs = m.mobs.map(([id, c]) => ({ mob: search.get('mobs', id), c })).filter((x) => x.mob);
+  if (!mobs.length) return null;
+  const levels = mobs.map((x) => x.mob.level);
+  const spawns = mobs.reduce((a, x) => a + x.c, 0);
+  return {
+    min: Math.min(...levels), max: Math.max(...levels), spawns,
+    avg: Math.round(mobs.reduce((a, x) => a + x.mob.level * x.c, 0) / spawns),
+    boss: mobs.some((x) => x.mob.boss), idx,
+  };
+}
+
+function grindCandidates(regions) {
+  const idx = search.idx();
+  if (!idx) return [];
+  const ok = new Set(regions);
+  const out = [];
+  for (const m of idx.maps) {
+    if (m.town || !m.mobs.length || !ok.has(m.region) || m.timeLimit) continue;
+    if (SKIP_STREETS.test(`${m.street} : ${m.name}`)) continue;
+    const L = mapLevels(m);
+    if (!L || L.boss || L.max - L.min > 40 || L.spawns < 5 || L.avg >= 190) continue;
+    const score = L.spawns * (m.street === 'Hidden Street' ? 0.4 : 1);
+    out.push({ id: m.id, name: m.name, street: m.street, region: m.regionName, mobMin: L.min, mobMax: L.max, avg: L.avg, spawns: L.spawns, score });
+  }
+  return out;
+}
+
+/** The densest maps in each 10-level bracket, spread so every level range gets some. */
+function autoPickGrind(regions, total) {
+  const brackets = {};
+  for (const c of grindCandidates(regions)) (brackets[Math.min(19, Math.floor((c.avg - 1) / 10))] ??= []).push(c);
+  const keys = Object.keys(brackets).map(Number).sort((a, b) => a - b);
+  if (!keys.length) return {};
+  const per = Math.max(1, Math.ceil(total / keys.length));
+  const picked = {};
+  for (const k of keys) {
+    for (const c of brackets[k].sort((a, b) => b.score - a.score).slice(0, per)) {
+      picked[c.id] = { on: true, count: c.spawns >= 40 ? 3 : 2, min: Math.max(1, c.mobMin - 3), max: Math.min(200, c.mobMax + 5) };
+    }
+  }
+  return picked;
+}
+
+function defaults() {
+  const towns = {};
+  for (const [id, , min, max, count] of TOWNS) towns[id] = { on: true, count, min, max };
+  return {
+    enabled: false, version: 0, regions: REGIONS_DEFAULT, huntingMaps: 60,
+    channels: { 1: 1, 2: 0.3, 3: 0 },
+    towns, grind: search.ready() ? autoPickGrind(REGIONS_DEFAULT, 60) : {},
+    chat: DEFAULT_CHAT, behavior: DEFAULT_BEHAVIOR,
+  };
+}
+
+function load() {
+  try {
+    const s = JSON.parse(fs.readFileSync(FILE, 'utf8'));
+    return { ...defaults(), ...s, behavior: { ...DEFAULT_BEHAVIOR, ...(s.behavior || {}) } };
+  } catch {
+    return defaults();
+  }
+}
+function save(s) {
+  fs.mkdirSync(cfg.dataDir, { recursive: true });
+  fs.writeFileSync(FILE, JSON.stringify(s, null, 1));
+}
+
+// ---------------------------------------------------------------- the plan sent to the server
+const SLOT_BY_TYPE = { Cap: 'cap', Coat: 'top', Longcoat: 'overall', Pants: 'pants', Shoes: 'shoes', Glove: 'glove', Cape: 'cape', Shield: 'shield' };
+const CLASS_BITS = { Beginner: 1, Warrior: 2, Magician: 4, Bowman: 8, Thief: 16, Pirate: 32 };
+
+function gearPool() {
+  const idx = search.idx();
+  const out = [];
+  for (const e of idx.equips) {
+    if (e.cash || e.quest || e.timeLimited || e.expireOnLogout || e.reqLevel > 200 || !e.name) continue;
+    const slot = e.cat === 'Weapon' ? 'weapon' : SLOT_BY_TYPE[e.cat];
+    if (!slot) continue;
+    const wt = Math.floor(e.id / 10000);
+    if (slot === 'weapon' && (wt < 130 || wt > 149 || wt === 134 || wt === 135 || wt === 136 || wt === 139)) continue;
+    const cls = e.reqJob === 0 ? 63 : e.classes.reduce((a, c) => a | (CLASS_BITS[c] || 0), 0);
+    out.push({ id: e.id, slot, lv: e.reqLevel, cls, wt: slot === 'weapon' ? wt : 0 });
+  }
+  return out;
+}
+
+function looks() {
+  const idx = search.idx();
+  const hair = { m: [], f: [] };
+  const face = { m: [], f: [] };
+  for (const c of idx.cosmetics) {
+    const g = Math.floor(c.id / 1000);
+    if (c.cat === 'Hair' && g === 30) hair.m.push(c.id);
+    else if (c.cat === 'Hair' && g === 31) hair.f.push(c.id);
+    else if (c.cat === 'Face' && g === 20) face.m.push(c.id);
+    else if (c.cat === 'Face' && g === 21) face.f.push(c.id);
+  }
+  const chairs = idx.items.filter((i) => i.category === 'Chair' && !i.cash).map((i) => i.id).slice(0, 60);
+  return { hair, face, chairs };
+}
+
+function buildPlan(s) {
+  const maps = [];
+  for (const [id, t] of Object.entries(s.towns)) if (t.on && t.count > 0) maps.push({ id: +id, kind: 'town', count: t.count, min: t.min, max: t.max });
+  for (const [id, g] of Object.entries(s.grind)) if (g.on && g.count > 0) maps.push({ id: +id, kind: 'grind', count: g.count, min: g.min, max: g.max });
+  const { hair, face, chairs } = looks();
+  return {
+    version: s.version, enabled: s.enabled, channels: s.channels, maps,
+    equips: gearPool(), hair, face, chairs,
+    chat: s.chat, behavior: s.behavior,
+  };
+}
+
+async function push(s) {
+  const plan = buildPlan(s);
+  return S.adminJson('/api/bots/config', plan);
+}
+
+function summary(s) {
+  const per = {};
+  const towns = Object.values(s.towns).filter((t) => t.on);
+  const grind = Object.values(s.grind).filter((g) => g.on);
+  for (const [ch, d] of Object.entries(s.channels)) {
+    per[ch] = [...towns, ...grind].reduce((a, m) => a + Math.round(m.count * d), 0);
+  }
+  return { towns: towns.length, grindMaps: grind.length, perChannel: per };
+}
+
+// keep the server in sync: after a game-server restart its bot plan is empty, so push ours again
+let lastPushError = '';
+async function syncLoop() {
+  const s = load();
+  if (!s.enabled || !search.ready()) return;
+  try {
+    const st = await S.admin('GET', '/api/bots');
+    if (st.version !== s.version || !st.enabled) { await push(s); lastPushError = ''; }
+  } catch (e) { lastPushError = e.message; }
+}
+setInterval(() => syncLoop().catch(() => {}), 30_000);
+
+module.exports = function botRoutes(app, audit) {
+  app.get('/api/bots', async (req, res, next) => {
+    try {
+      const s = load();
+      let live = null;
+      try { live = await S.admin('GET', '/api/bots'); } catch (e) { live = { error: e.message }; }
+      let channelCount = 3;
+      try { channelCount = Math.max(1, ...conf.getWorlds().map((w) => w.channels || 0)); } catch { /* config unreadable */ }
+      res.json({ settings: s, summary: summary(s), live, lastPushError, channelCount });
+    } catch (e) { next(e); }
+  });
+
+  app.get('/api/bots/maps', (req, res) => {
+    const s = load();
+    const regions = req.query.regions ? String(req.query.regions).split(',') : s.regions;
+    const rows = grindCandidates(regions).map((c) => ({ ...c, setting: s.grind[c.id] || null }));
+    const towns = TOWNS.map(([id, label]) => ({ id, label, ...search.mapRef(id), setting: s.towns[id] || null }));
+    res.json({ grind: rows, towns, regions: (search.facets()?.regions || []) });
+  });
+
+  // save settings (and push them live if bots are on)
+  app.put('/api/bots/settings', async (req, res, next) => {
+    try {
+      const cur = load();
+      const b = req.body || {};
+      const s = { ...cur };
+      if (b.channels) s.channels = Object.fromEntries(Object.entries(b.channels).map(([k, v]) => [String(+k), Math.max(0, Math.min(5, +v || 0))]).filter(([k]) => +k > 0));
+      if (b.towns) s.towns = sanitizeMaps(b.towns);
+      if (b.grind) s.grind = sanitizeMaps(b.grind);
+      if (b.chat) s.chat = { town: lines(b.chat.town, cur.chat.town), grind: lines(b.chat.grind, cur.chat.grind) };
+      if (b.behavior) s.behavior = { ...cur.behavior, ...pickNumbers(b.behavior) };
+      if (Array.isArray(b.regions)) s.regions = b.regions.map(String);
+      if (b.huntingMaps !== undefined) s.huntingMaps = Math.max(0, Math.min(400, Math.round(+b.huntingMaps || 0)));
+      s.version = Date.now();
+      save(s);
+      audit(req, 'bots.settings');
+      let pushed = false;
+      if (s.enabled) { await push(s); pushed = true; }
+      res.json({ ok: true, pushed, summary: summary(s) });
+    } catch (e) { next(e); }
+  });
+
+  app.post('/api/bots/autopick', (req, res) => {
+    const s = load();
+    const n = Math.max(0, Math.min(400, Math.round(+req.body.count || s.huntingMaps || 60)));
+    const regions = Array.isArray(req.body.regions) ? req.body.regions : s.regions;
+    res.json({ grind: autoPickGrind(regions, n) });
+  });
+
+  app.post('/api/bots/start', async (req, res, next) => {
+    try {
+      const s = load();
+      s.enabled = true;
+      s.version = Date.now();
+      save(s);
+      const live = await push(s);
+      audit(req, 'bots.start', summary(s).perChannel);
+      res.json({ ok: true, live });
+    } catch (e) { next(e); }
+  });
+
+  app.post('/api/bots/stop', async (req, res, next) => {
+    try {
+      const s = load();
+      s.enabled = false;
+      s.version = Date.now();
+      save(s);
+      await S.admin('POST', '/api/bots/stop', {}).catch((e) => { if (!/not reachable/.test(e.message)) throw e; });
+      audit(req, 'bots.stop');
+      res.json({ ok: true });
+    } catch (e) { next(e); }
+  });
+
+  app.post('/api/bots/respawn', async (req, res, next) => {
+    try {
+      await S.admin('POST', '/api/bots/respawn', {});
+      audit(req, 'bots.respawn');
+      res.json({ ok: true });
+    } catch (e) { next(e); }
+  });
+
+  app.post('/api/bots/reset', (req, res) => {
+    const s = { ...defaults(), enabled: load().enabled, version: Date.now() };
+    save(s);
+    audit(req, 'bots.reset');
+    res.json({ ok: true });
+  });
+};
+
+function sanitizeMaps(m) {
+  const out = {};
+  for (const [id, v] of Object.entries(m || {})) {
+    if (!search.get('maps', +id)) continue;
+    const min = Math.max(1, Math.min(200, Math.round(+v.min || 1)));
+    out[+id] = { on: !!v.on, count: Math.max(0, Math.min(60, Math.round(+v.count || 0))), min, max: Math.max(min, Math.min(200, Math.round(+v.max || min))) };
+  }
+  return out;
+}
+function lines(v, def) {
+  if (!Array.isArray(v)) return def;
+  return v.map((x) => String(x).trim().slice(0, 70)).filter(Boolean).slice(0, 200);
+}
+function pickNumbers(b) {
+  const out = {};
+  for (const k of Object.keys(DEFAULT_BEHAVIOR)) {
+    if (b[k] === undefined) continue;
+    out[k] = typeof DEFAULT_BEHAVIOR[k] === 'boolean' ? !!b[k] : Number(b[k]);
+    if (typeof out[k] === 'number' && Number.isNaN(out[k])) delete out[k];
+  }
+  return out;
+}
+
+module.exports.buildPlan = buildPlan;
+module.exports.autoPickGrind = autoPickGrind;
+module.exports.defaults = defaults;

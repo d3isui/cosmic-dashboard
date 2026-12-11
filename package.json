@@ -1,0 +1,29 @@
+{
+  "name": "cosmic-dashboard",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A web dashboard for Cosmic, the MapleStory v83 server emulator",
+  "main": "server/app.js",
+  "scripts": {
+    "start": "node server/app.js",
+    "index": "node server/indexer.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "express": "^5.1.0",
+    "mysql2": "^3.11.0",
+    "yaml": "^2.6.0"
+  },
+  "license": "AGPL-3.0-only",
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "maplestory",
+    "cosmic",
+    "v83",
+    "private-server",
+    "dashboard"
+  ]
+}

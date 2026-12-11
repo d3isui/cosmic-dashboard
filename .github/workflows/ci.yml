@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '17 6 * * 1' # weekly: catch upstream Cosmic changes that break the server patch
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t cosmic-dashboard .
+
+  server-patch:
+    name: server patch applies and Cosmic builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+          cache: maven
+      - run: git clone --depth 1 https://github.com/P0nk/Cosmic.git cosmic
+      - run: git -C cosmic apply "$GITHUB_WORKSPACE/server-patch/cosmic-admin-api.patch"
+      - name: Build Cosmic with the patch
+        run: mvn -B -q -f cosmic/pom.xml -Dmaven.test.skip package
+      - name: Bot unit tests against real maps
+        run: |
+          B=cosmic/src/main/java/net/server/bots
+          javac -d /tmp/bt $B/Json.java $B/BotConfig.java $B/Platforms.java server-patch/tests/*.java
+          java -cp /tmp/bt ConfigTest
+          java -cp /tmp/bt PlatformsTest cosmic/wz/Map.wz/Map/Map1/104040000.img.xml cosmic/wz/Map.wz/Map/Map2/211010000.img.xml cosmic/wz/Map.wz/Map/Map1/100000000.img.xml cosmic/wz/Map.wz/Map/Map2/220000000.img.xml
