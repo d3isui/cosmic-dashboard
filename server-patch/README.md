@@ -8,9 +8,9 @@ The dashboard reads the database and config on its own. The live features (MotD 
 |---|---|
 | `src/main/java/net/server/admin/AdminApiServer.java` | New. A tiny HTTP server built on the JDK's `com.sun.net.httpserver`, so there are no new dependencies. |
 | `src/main/java/net/server/Server.java` | One line in `init()` starts the API once the server is online. A new `unloadGuild(int)` method lets the server drop a cached guild after the dashboard edits it in the database. |
-| `src/main/java/net/server/bots/` | New. The bots: a client with no connection (`BotClient`), character creation with names, looks and gear (`BotFactory`), walking on footholds (`Platforms`), the town/hunting state machine (`Bot`), the per-channel spawner (`BotManager`), and the plan format (`BotConfig`, `Json`). |
+| `src/main/java/net/server/bots/` | New. The bots: a client with no connection (`BotClient`), character creation with names, looks and gear (`BotFactory`), walking on footholds (`Platforms`), jumps, drops, ladders, ropes and in-map portals between platforms (`Moves`), attacking skills per job (`BotSkills`), the town/hunting state machine (`Bot`), the per-channel spawner (`BotManager`), and the plan format (`BotConfig`, `Json`). |
 | `src/main/java/server/maps/MapleMap.java` | `addBot`/`removeBot`: put a character on the map without running login scripts or timers. |
-| `src/main/java/server/maps/FootholdTree.java` | `getAllFootholds()`, so bots can find walkable platforms. |
+| `src/main/java/server/maps/FootholdTree.java` | `getAllFootholds()`, a fallback for finding walkable platforms if a map's WZ data can't be read. |
 | `src/main/java/server/life/Monster.java` | Three guards: only logged-in characters can control monsters or drive aggro. Bots are never logged in, so monster control always stays with real players' clients. |
 
 ### How bots fit into Cosmic
@@ -18,6 +18,8 @@ The dashboard reads the database and config on its own. The live features (MotD 
 - A bot is a normal `Character` with a `BotClient` that drops every packet sent to it. It is never marked logged in, so it is never saved and never controls monsters. It's also kept out of the channel's player storage, so it doesn't show in `/find`, whispers or online counts.
 - Bot character ids start at 1,900,000,000, far above anything the database hands out.
 - Bots walk along connected floor footholds and broadcast the same movement, attack, chat, chair, emote and damage packets real players produce, built with Cosmic's own packet code.
+- To change platforms, each map's footholds, ladders, ropes and same-map portals are read from its WZ data. Jumps and falls are simulated with v83 physics (walk 125 px/s, jump 555 px/s, gravity 2000 px/s²) so a bot only makes moves a player could: it lands on a floor, never passes a wall, and respects footholds marked "can't drop through" or "can't jump through". A whole jump or climb goes out as one movement packet. Using a same-map portal shows as leaving and reappearing, like a player's. The links are worked out once per map on a background thread.
+- Attacks use the job's skills where its weapon allows (54 skills, from Power Strike to Genesis, each checked against Skill.wz for its animation, targets and hits). Multi-target skills hit the nearest monsters in front of the bot on its platform. Charge-up and hold-to-attack skills, special area skills and skills that move the character aren't used.
 - Hunting bots damage monsters through `MapleMap.damageMonster`, so kills and drops work as normal. They gain no EXP (`toggleExpGain`), and pick up only drops they own.
 - Damage to bots is simulated, since monsters attack through the controlling player's client. When a bot dies, it leaves and comes back after the configured delay.
 

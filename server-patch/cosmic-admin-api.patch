@@ -724,10 +724,10 @@ index 000000000..e24acd7f0
 +}
 diff --git a/src/main/java/net/server/bots/Bot.java b/src/main/java/net/server/bots/Bot.java
 new file mode 100644
-index 000000000..d36996cc2
+index 000000000..63819934a
 --- /dev/null
 +++ b/src/main/java/net/server/bots/Bot.java
-@@ -0,0 +1,587 @@
+@@ -0,0 +1,820 @@
 +package net.server.bots;
 +
 +import client.Character;
@@ -753,10 +753,10 @@ index 000000000..d36996cc2
 + * their own drops, take the occasional hit, and come back a little later when they die.
 + */
 +final class Bot {
-+    enum State { IDLE, WALK, SIT, HUNT, LOOT, DEAD, GONE }
++    enum State { IDLE, WALK, SIT, HUNT, LOOT, TRAVEL, DEAD, GONE }
 +
 +    // v83 stances (odd = facing left)
-+    private static final int WALK_R = 2, STAND_R = 4;
++    private static final int WALK_R = 2, STAND_R = 4, JUMP_R = 6, LADDER = 14, ROPE = 16;
 +    private static final double WALK_SPEED = 125; // px/s at 100% speed
 +    private static final int MOVE_PACKET_MS = 500;
 +
@@ -765,6 +765,8 @@ index 000000000..d36996cc2
 +    final int world;
 +    final int channel;
 +    final BotFactory.AttackStyle style;
++    final List<BotSkills.Skill> skills;
++    final boolean magician;
 +    final int maxHp;
 +    final long expiresAt;
 +
@@ -788,6 +790,15 @@ index 000000000..d36996cc2
 +    private long respawnAt;
 +    private Monster unreachable;
 +    private long unreachableUntil;
++    private BotSkills.Skill nextSkill;
++    private long ultimateReadyAt;
++
++    // trips between platforms
++    private List<Moves.Link> route;
++    private Moves.Link doing;
++    private long doneAt;
++    private long chainSince;
++    private long noTargetPatience;
 +
 +    // movement packet bookkeeping
 +    private long lastMoveSent;
@@ -800,6 +811,8 @@ index 000000000..d36996cc2
 +    Bot(BotFactory.Built built, BotConfig.MapPlan plan, int world, int channel, long now, BotConfig cfg) {
 +        this.chr = built.chr();
 +        this.style = built.style();
++        this.skills = BotSkills.forJob(built.job(), built.weaponType());
++        this.magician = built.job() / 100 == 2;
 +        this.maxHp = built.maxHp();
 +        this.plan = plan;
 +        this.world = world;
@@ -849,6 +862,10 @@ index 000000000..d36996cc2
 +        walkTo = x;
 +        target = null;
 +        loot = null;
++        route = null;
++        doing = null;
++        chainSince = now;
++        nextSkill = BotSkills.pick(skills, magician, now, ultimateReadyAt);
 +        goIdle(now, 1500, 5000);
 +        return true;
 +    }
@@ -941,6 +958,7 @@ index 000000000..d36996cc2
 +            }
 +            case HUNT -> hunt(now, dtSec, cfg);
 +            case LOOT -> lootStep(now, dtSec);
++            case TRAVEL -> travel(now, dtSec, cfg);
 +            default -> {
 +            }
 +        }
@@ -961,6 +979,8 @@ index 000000000..d36996cc2
 +            sit(cfg.chairs[r.nextInt(cfg.chairs.length)]);
 +            state = State.SIT;
 +            stateUntil = now + 20_000 + r.nextInt(70_000);
++        } else if (roll < cfg.sitChance + 0.12 && plan.kind() == BotConfig.Kind.TOWN && tripTo(otherPlatform(), 4, now)) {
++            return;
 +        } else if (roll < 0.75) {
 +            double span = Math.min(450, (chain.safeMax() - chain.safeMin()) / 2.0);
 +            walkTo = clampX(x + (r.nextBoolean() ? 1 : -1) * (60 + r.nextDouble() * span));
@@ -982,6 +1002,11 @@ index 000000000..d36996cc2
 +            if (target == null) {
 +                if (noTargetSince == 0) {
 +                    noTargetSince = now;
++                    noTargetPatience = 2_500 + ThreadLocalRandom.current().nextInt(4_000);
++                }
++                if (now - noTargetSince > noTargetPatience && tripTo(platformsWithMonsters(), 8, now)) {
++                    noTargetSince = 0;
++                    return;
 +                }
 +                // nothing here: stroll, and after a while try another platform with monsters on it
 +                if (now - noTargetSince > 25_000) {
@@ -996,10 +1021,14 @@ index 000000000..d36996cc2
 +                return;
 +            }
 +            noTargetSince = 0;
++            // now and then move on to another platform with monsters, the way players drift around a map
++            if (now - chainSince > 90_000 && ThreadLocalRandom.current().nextInt(40) == 0 && tripTo(platformsWithMonsters(), 8, now)) {
++                return;
++            }
 +        }
 +
 +        Point mp = target.getPosition();
-+        double range = style.ranged() ? 260 : 60;
++        double range = reach();
 +        double dist = Math.abs(mp.x - x);
 +        if (dist > range) {
 +            // stop just inside range, on our side of the monster
@@ -1018,8 +1047,9 @@ index 000000000..d36996cc2
 +        left = mp.x < x;
 +        Monster mob = target;
 +        if (now >= nextAttack) {
++            boolean skill = nextSkill != null;
 +            attack(mob, cfg, now);
-+            nextAttack = now + 550 + style.speed() * 70L + ThreadLocalRandom.current().nextInt(250);
++            nextAttack = now + (skill ? 750 : 550) + style.speed() * 70L + ThreadLocalRandom.current().nextInt(300);
 +        }
 +        if (state == State.HUNT && mob.isAlive()) {
 +            maybeGetHit(mob, dtSec, now, cfg);
@@ -1053,24 +1083,89 @@ index 000000000..d36996cc2
 +        return best;
 +    }
 +
++    /** How close the bot wants to be for its next attack. */
++    private double reach() {
++        if (nextSkill != null) {
++            return nextSkill.range() * 0.85;
++        }
++        return style.ranged() ? 260 : 60;
++    }
++
 +    private void attack(Monster mob, BotConfig cfg, long now) {
 +        ThreadLocalRandom r = ThreadLocalRandom.current();
-+        // a few hits per monster, whatever its level: looks like a player fighting at the right level
-+        int hits = 2 + r.nextInt(5);
-+        int damage = Math.max(1, (int) (mob.getMaxHp() / (double) hits * (0.85 + r.nextDouble() * 0.3)));
-+        int action = style.actions()[r.nextInt(style.actions().length)];
++        BotSkills.Skill sk = nextSkill;
++        int mobs = sk != null ? sk.mobs() : 1;
++        int lines = sk != null ? sk.lines() : 1;
++
++        // the main target, plus others in front of the bot on its platform for skills that hit several
++        List<Monster> hit = new java.util.ArrayList<>();
++        hit.add(mob);
++        if (mobs > 1) {
++            double range = sk.range();
++            List<Monster> more = new java.util.ArrayList<>();
++            for (Monster m : map.getAllMonsters()) {
++                if (m == mob || !m.isAlive() || m.isBoss() || m.getStats().isFriendly()) {
++                    continue;
++                }
++                Point p = m.getPosition();
++                double dx = p.x - x;
++                if ((left ? -dx : dx) >= -20 && Math.abs(dx) <= range && onMyChain(p)) {
++                    more.add(m);
++                }
++            }
++            more.sort(java.util.Comparator.comparingDouble(m -> Math.abs(m.getPosition().x - x)));
++            for (int k = 0; k < more.size() && hit.size() < mobs; k++) {
++                hit.add(more.get(k));
++            }
++        }
++
++        // a few casts per monster, whatever its level: looks like a player fighting at the right level
++        Map<Integer, AttackTarget> targets = new java.util.LinkedHashMap<>();
++        Map<Monster, Integer> totals = new java.util.LinkedHashMap<>();
++        for (Monster m : hit) {
++            int casts = 2 + r.nextInt(4);
++            int total = Math.max(1, (int) (m.getMaxHp() / (double) casts * (0.85 + r.nextDouble() * 0.3)));
++            List<Integer> dmg = new java.util.ArrayList<>();
++            int remaining = total;
++            for (int k = 0; k < lines; k++) {
++                int line = k == lines - 1 ? remaining : Math.max(1, (int) (total / (double) lines * (0.8 + r.nextDouble() * 0.4)));
++                line = Math.max(1, Math.min(line, Math.max(1, remaining - (lines - 1 - k))));
++                dmg.add(line);
++                remaining -= line;
++            }
++            targets.put(m.getObjectId(), new AttackTarget((short) 0, dmg));
++            totals.put(m, dmg.stream().mapToInt(Integer::intValue).sum());
++        }
++
++        int[] actions = sk != null && sk.actions().length > 0 ? sk.actions() : style.actions();
++        int action = actions[r.nextInt(actions.length)];
 +        int dirByte = action & 0xFF;
 +        int stanceByte = (left ? 0x80 : 0) | ((action >> 8) & 0x7F);
-+        int countAndLines = (1 << 4) | 1; // one monster, one damage line
-+        Map<Integer, AttackTarget> targets = Map.of(mob.getObjectId(), new AttackTarget((short) 0, List.of(damage)));
-+        Packet p = style.ranged()
-+                ? PacketCreator.rangedAttack(chr, 0, 0, stanceByte, countAndLines, style.projectile(), targets, style.speed(), dirByte, 0)
-+                : PacketCreator.closeRangeAttack(chr, 0, 0, stanceByte, countAndLines, targets, style.speed(), dirByte, 0);
++        int countAndLines = (hit.size() << 4) | lines;
++        int skillId = sk != null ? sk.id() : 0;
++        int skillLevel = sk != null ? sk.levelFor(chr.getLevel()) : 0;
++        BotSkills.Kind kind = sk != null ? sk.kind() : style.ranged() ? BotSkills.Kind.RANGED : BotSkills.Kind.MELEE;
++        Packet p = switch (kind) {
++            case MAGIC -> PacketCreator.magicAttack(chr, skillId, skillLevel, stanceByte, countAndLines, targets, -1, style.speed(), dirByte, 0);
++            case RANGED -> PacketCreator.rangedAttack(chr, skillId, skillLevel, stanceByte, countAndLines, style.projectile(), targets, style.speed(), dirByte, 0);
++            case MELEE -> PacketCreator.closeRangeAttack(chr, skillId, skillLevel, stanceByte, countAndLines, targets, style.speed(), dirByte, 0);
++        };
 +        map.broadcastMessage(chr, p, false, true);
++        if (sk != null && sk.ultimate()) {
++            ultimateReadyAt = now + 20_000 + r.nextInt(25_000);
++        }
 +
-+        boolean wasAlive = mob.isAlive();
-+        map.damageMonster(chr, mob, damage);
-+        if (wasAlive && !mob.isAlive()) {
++        boolean killedMain = false;
++        for (Map.Entry<Monster, Integer> e : totals.entrySet()) {
++            Monster m = e.getKey();
++            boolean wasAlive = m.isAlive();
++            map.damageMonster(chr, m, e.getValue());
++            if (m == mob && wasAlive && !m.isAlive()) {
++                killedMain = true;
++            }
++        }
++        nextSkill = BotSkills.pick(skills, magician, now, ultimateReadyAt);
++        if (killedMain) {
 +            target = null;
 +            if (r.nextDouble() < cfg.lootChance) {
 +                state = State.LOOT;
@@ -1173,6 +1268,143 @@ index 000000000..d36996cc2
 +        return best;
 +    }
 +
++    // ---------------------------------------------------------------- moving between platforms
++
++    /** Platforms (other than this one) with live monsters on them. */
++    private java.util.function.Predicate<Platforms.Chain> platformsWithMonsters() {
++        java.util.Set<Platforms.Chain> withMobs = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
++        for (Monster mob : map.getAllMonsters()) {
++            if (mob.isAlive() && !mob.isBoss() && !mob.getStats().isFriendly()) {
++                Point p = mob.getPosition();
++                Platforms.Chain c = platforms.chainAt(p.x, p.y, 45);
++                if (c != null && c != chain && c.length() >= 60) {
++                    withMobs.add(c);
++                }
++            }
++        }
++        return withMobs::contains;
++    }
++
++    /** One random roomy platform other than this one. */
++    private java.util.function.Predicate<Platforms.Chain> otherPlatform() {
++        List<Platforms.Chain> roomy = platforms.walkable(150);
++        roomy.remove(chain);
++        if (roomy.isEmpty()) {
++            return c -> false;
++        }
++        Platforms.Chain pick = roomy.get(ThreadLocalRandom.current().nextInt(roomy.size()));
++        return c -> c == pick;
++    }
++
++    /** Plans a trip to the nearest platform {@code goal} accepts and sets off. False if there's no way there (yet). */
++    private boolean tripTo(java.util.function.Predicate<Platforms.Chain> goal, int maxHops, long now) {
++        Map<Platforms.Chain, List<Moves.Link>> links = platforms.linksIfReady();
++        if (links == null) {
++            return false; // still being worked out for this map
++        }
++        List<Moves.Link> path = Moves.route(links, chain, x, goal, maxHops);
++        if (path == null || path.isEmpty()) {
++            return false;
++        }
++        route = new java.util.ArrayList<>(path);
++        doing = null;
++        target = null;
++        state = State.TRAVEL;
++        return true;
++    }
++
++    private void travel(long now, double dtSec, BotConfig cfg) {
++        if (doing != null) {
++            if (now < doneAt) {
++                return;
++            }
++            chain = doing.to();
++            x = doing.toX();
++            chainSince = now;
++            doing = null;
++        }
++        if (route == null || route.isEmpty() || route.get(0).from() != chain) {
++            route = null;
++            if (plan.kind() == BotConfig.Kind.GRIND && cfg.fight) {
++                state = State.HUNT;
++            } else {
++                goIdle(now, 1500, 6000);
++            }
++            return;
++        }
++        Moves.Link next = route.get(0);
++        if (!walkAlong(next.fromX(), dtSec)) {
++            return;
++        }
++        route.remove(0);
++        halt();
++        flushMovement(now); // finish the walk first
++        play(next, now);
++    }
++
++    /** Walks toward tx, allowed right up to the platform's ends (to walk off or jump from an edge). */
++    private boolean walkAlong(double tx, double dtSec) {
++        tx = Math.max(chain.minX, Math.min(chain.maxX, tx));
++        double dx = tx - x;
++        if (Math.abs(dx) < 3) {
++            x = tx;
++            return true;
++        }
++        left = dx < 0;
++        double step = Math.min(Math.abs(dx), WALK_SPEED * dtSec);
++        if (!segOpen) {
++            segOpen = true;
++            segStart = tickNow - Math.round(step / WALK_SPEED * 1000);
++        }
++        x += left ? -step : step;
++        moving = true;
++        return false;
++    }
++
++    /** Plays one link to everyone on the map as a single movement packet (or a quick respawn for a portal). */
++    private void play(Moves.Link l, long now) {
++        Platforms.Chain to = l.to();
++        Point end = new Point(l.toX(), to.yAt(l.toX()));
++        if (l.dir() != 0) {
++            left = l.dir() < 0;
++        }
++        if (l.kind() == Moves.Kind.PORTAL) {
++            map.removeBot(chr);
++            chr.setPosition(end);
++            chr.setStance(stance(false));
++            map.addBot(chr);
++        } else {
++            OutPacket p = OutPacket.create(SendOpcode.MOVE_PLAYER);
++            p.writeInt(chr.getId());
++            p.writePos(lastSentPos);
++            p.writeByte(l.steps().size());
++            for (int k = 0; k < l.steps().size(); k++) {
++                Moves.Step st = l.steps().get(k);
++                boolean last = k == l.steps().size() - 1;
++                int pose = switch (st.pose()) {
++                    case JUMP -> JUMP_R + (left ? 1 : 0);
++                    case LADDER -> LADDER;
++                    case ROPE -> ROPE;
++                    case STAND -> STAND_R + (left ? 1 : 0);
++                };
++                AbsoluteLifeMovement m = new AbsoluteLifeMovement(0, new Point(st.x(), st.y()), st.ms(), pose);
++                m.setFh(st.pose() == Moves.Pose.STAND && last ? to.segAt(st.x()).id() : 0);
++                m.setPixelsPerSecond(new Point(st.vx(), st.vy()));
++                m.serialize(p);
++            }
++            map.broadcastMessage(chr, p, false);
++            chr.setPosition(end);
++            chr.setStance(STAND_R + (left ? 1 : 0));
++        }
++        doing = l;
++        doneAt = now + l.durationMs();
++        lastSentPos = end;
++        lastMoveSent = doneAt;
++        lastSentMoving = false;
++        segOpen = false;
++        moving = false;
++    }
++
 +    // ---------------------------------------------------------------- town behaviour
 +
 +    private void sit(int chairId) {
@@ -1263,7 +1495,8 @@ index 000000000..d36996cc2
 +     * so the client plays it at walking speed and the bot ends where the server thinks it is.
 +     */
 +    private void flushMovement(long now) {
-+        if (map == null || state == State.DEAD || state == State.GONE) {
++        if (map == null || state == State.DEAD || state == State.GONE || doing != null) {
++            moving = false;
 +            return;
 +        }
 +        Point pos = new Point((int) Math.round(x), chain.yAt(x));
@@ -1486,10 +1719,10 @@ index 000000000..7380871cc
 +}
 diff --git a/src/main/java/net/server/bots/BotFactory.java b/src/main/java/net/server/bots/BotFactory.java
 new file mode 100644
-index 000000000..a300c6322
+index 000000000..10d5b4a4f
 --- /dev/null
 +++ b/src/main/java/net/server/bots/BotFactory.java
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,300 @@
 +package net.server.bots;
 +
 +import client.Character;
@@ -1569,20 +1802,7 @@ index 000000000..a300c6322
 +    }
 +
 +    static int[] weaponTypes(int job) {
-+        int branch = job / 10 % 10;
-+        return switch (job / 100) {
-+            case 1 -> switch (branch) {
-+                case 1 -> new int[]{130, 131, 140, 141};
-+                case 2 -> new int[]{130, 132, 140, 142};
-+                case 3 -> new int[]{143, 144};
-+                default -> new int[]{130, 131, 132, 140, 141, 142, 143, 144};
-+            };
-+            case 2 -> new int[]{137, 138};
-+            case 3 -> branch == 1 ? new int[]{145} : branch == 2 ? new int[]{146} : new int[]{145, 146};
-+            case 4 -> branch == 1 ? new int[]{147} : branch == 2 ? new int[]{133} : new int[]{147, 133};
-+            case 5 -> branch == 1 ? new int[]{148} : branch == 2 ? new int[]{149} : new int[]{148, 149};
-+            default -> new int[]{130, 131, 132, 133};
-+        };
++        return BotSkills.weaponTypes(job);
 +    }
 +
 +    // ---------------------------------------------------------------- names
@@ -1676,7 +1896,7 @@ index 000000000..a300c6322
 +    }
 +
 +    // ---------------------------------------------------------------- building a bot
-+    public record Built(Character chr, AttackStyle style, int maxHp) {}
++    public record Built(Character chr, AttackStyle style, int maxHp, int job, int weaponType) {}
 +
 +    static Built create(BotConfig cfg, int id, int world, int channel, int level) {
 +        ThreadLocalRandom r = ThreadLocalRandom.current();
@@ -1704,7 +1924,7 @@ index 000000000..a300c6322
 +
 +        int weaponType = equip(chr, cfg, job, level, r);
 +        int maxHp = 50 + level * (job / 100 == 1 ? 45 : job / 100 == 2 ? 18 : 26);
-+        return new Built(chr, styleFor(weaponType), maxHp);
++        return new Built(chr, styleFor(weaponType), maxHp, job, weaponType);
 +    }
 +
 +    private static int pick(int[] a, ThreadLocalRandom r) {
@@ -1805,10 +2025,10 @@ index 000000000..a300c6322
 +}
 diff --git a/src/main/java/net/server/bots/BotManager.java b/src/main/java/net/server/bots/BotManager.java
 new file mode 100644
-index 000000000..f3f54124d
+index 000000000..7a87bea57
 --- /dev/null
 +++ b/src/main/java/net/server/bots/BotManager.java
-@@ -0,0 +1,283 @@
+@@ -0,0 +1,367 @@
 +package net.server.bots;
 +
 +import client.Character;
@@ -1817,6 +2037,11 @@ index 000000000..f3f54124d
 +import net.server.world.World;
 +import org.slf4j.Logger;
 +import org.slf4j.LoggerFactory;
++import provider.Data;
++import provider.DataProvider;
++import provider.DataProviderFactory;
++import provider.DataTool;
++import provider.wz.WZFiles;
 +import server.TimerManager;
 +import server.maps.Foothold;
 +import server.maps.MapleMap;
@@ -1827,6 +2052,8 @@ index 000000000..f3f54124d
 +import java.util.List;
 +import java.util.Map;
 +import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
 +import java.util.concurrent.ScheduledFuture;
 +import java.util.concurrent.ThreadLocalRandom;
 +import java.util.concurrent.atomic.AtomicInteger;
@@ -2037,7 +2264,8 @@ index 000000000..f3f54124d
 +            lastError = "map " + plan.mapId() + " could not be loaded";
 +            return;
 +        }
-+        Platforms platforms = platformCache.computeIfAbsent(plan.mapId(), id -> platformsOf(ch.getMapFactory().getMap(id)));
++        final MapleMap loaded = map;
++        Platforms platforms = platformCache.computeIfAbsent(plan.mapId(), id -> platformsOf(id, loaded));
 +        // levels lean toward the middle of the range
 +        int span = plan.maxLevel() - plan.minLevel();
 +        int level = plan.minLevel() + (span <= 0 ? 0 : (r.nextInt(span + 1) + r.nextInt(span + 1)) / 2);
@@ -2055,12 +2283,88 @@ index 000000000..f3f54124d
 +        }
 +    }
 +
-+    private static Platforms platformsOf(MapleMap map) {
-+        List<Platforms.Seg> segs = new ArrayList<>();
-+        for (Foothold f : map.getFootholds().getAllFootholds()) {
-+            segs.add(new Platforms.Seg(f.getId(), f.getX1(), f.getY1(), f.getX2(), f.getY2(), f.getPrev(), f.getNext()));
++    /** Works out jump/drop/ladder links off the bot threads; bots only travel between platforms once they're ready. */
++    private static final ExecutorService LINK_WORKER = Executors.newSingleThreadExecutor(r -> {
++        Thread t = new Thread(r, "bot-map-links");
++        t.setDaemon(true);
++        t.setPriority(Thread.MIN_PRIORITY);
++        return t;
++    });
++
++    /**
++     * Platforms of a map, read from its WZ data: footholds (with their "can't drop through" and
++     * "can't jump through" flags), ladders and ropes, and portals that lead elsewhere on the same map.
++     * Falls back to the loaded map's footholds if the data can't be read.
++     */
++    private static Platforms platformsOf(int mapId, MapleMap map) {
++        Platforms p;
++        try {
++            p = readPlatforms(mapId);
++        } catch (Exception e) {
++            log.warn("Bots: could not read map {} data, bots there won't change platforms", mapId, e);
++            List<Platforms.Seg> segs = new ArrayList<>();
++            for (Foothold f : map.getFootholds().getAllFootholds()) {
++                segs.add(new Platforms.Seg(f.getId(), f.getX1(), f.getY1(), f.getX2(), f.getY2(), f.getPrev(), f.getNext()));
++            }
++            return Platforms.build(segs);
 +        }
-+        return Platforms.build(segs);
++        final Platforms ready = p;
++        LINK_WORKER.submit(() -> {
++            try {
++                ready.links();
++            } catch (Throwable t) {
++                log.warn("Bots: could not work out platform links for map {}", mapId, t);
++            }
++        });
++        return p;
++    }
++
++    private static Platforms readPlatforms(int mapId) {
++        DataProvider source = DataProviderFactory.getDataProvider(WZFiles.MAP);
++        Data data = source.getData(mapPath(mapId));
++        String link = DataTool.getString("info/link", data, "");
++        if (!link.isEmpty()) {
++            data = source.getData(mapPath(Integer.parseInt(link)));
++        }
++        List<Platforms.Seg> segs = new ArrayList<>();
++        for (Data layer : data.getChildByPath("foothold")) {
++            for (Data group : layer) {
++                for (Data f : group) {
++                    segs.add(new Platforms.Seg(Integer.parseInt(f.getName()),
++                            DataTool.getInt("x1", f, 0), DataTool.getInt("y1", f, 0), DataTool.getInt("x2", f, 0), DataTool.getInt("y2", f, 0),
++                            DataTool.getInt("prev", f, 0), DataTool.getInt("next", f, 0),
++                            DataTool.getInt("forbidFallDown", f, 0) != 0, DataTool.getInt("cantThrough", f, 0) != 0));
++                }
++            }
++        }
++        List<Platforms.Rope> ropes = new ArrayList<>();
++        Data ladders = data.getChildByPath("ladderRope");
++        if (ladders != null) {
++            for (Data l : ladders) {
++                ropes.add(new Platforms.Rope(DataTool.getInt("x", l, 0), DataTool.getInt("y1", l, 0), DataTool.getInt("y2", l, 0),
++                        DataTool.getInt("l", l, 0) != 0, DataTool.getInt("uf", l, 1) != 0));
++            }
++        }
++        List<Platforms.InnerPortal> portals = new ArrayList<>();
++        Data portalData = data.getChildByPath("portal");
++        if (portalData != null) {
++            Map<String, java.awt.Point> byName = new HashMap<>();
++            for (Data pd : portalData) {
++                byName.putIfAbsent(DataTool.getString("pn", pd, ""), new java.awt.Point(DataTool.getInt("x", pd, 0), DataTool.getInt("y", pd, 0)));
++            }
++            for (Data pd : portalData) {
++                int tm = DataTool.getInt("tm", pd, 999999999);
++                java.awt.Point to = byName.get(DataTool.getString("tn", pd, ""));
++                if (tm == mapId && to != null) {
++                    portals.add(new Platforms.InnerPortal(DataTool.getInt("x", pd, 0), DataTool.getInt("y", pd, 0), to.x, to.y));
++                }
++            }
++        }
++        return Platforms.build(segs, ropes, portals);
++    }
++
++    private static String mapPath(int mapId) {
++        return "Map/Map" + (mapId / 100000000) + "/" + String.format("%09d", mapId) + ".img";
 +    }
 +
 +    private static String key(int world, int channel, int map) {
@@ -2090,6 +2394,240 @@ index 000000000..f3f54124d
 +        out.put("perMap", perMap);
 +        out.put("bots", list);
 +        return out;
++    }
++}
+diff --git a/src/main/java/net/server/bots/BotSkills.java b/src/main/java/net/server/bots/BotSkills.java
+new file mode 100644
+index 000000000..335208514
+--- /dev/null
++++ b/src/main/java/net/server/bots/BotSkills.java
+@@ -0,0 +1,228 @@
++package net.server.bots;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.concurrent.ThreadLocalRandom;
++
++/**
++ * The attacking skills bots use, per explorer job, taken from Skill.wz: skill id, max level, the
++ * character animation(s) the skill plays (indices into the action table; none means the weapon's
++ * own attack animation), how many monsters it hits and how many damage lines each gets.
++ * <p>
++ * Left out on purpose: charge/keydown skills (Hurricane, Rapid Fire, Corkscrew, Grenade, Piercing
++ * Arrow, Explosion), "special" area skills (Arrow Rain, Arrow Eruption, Inferno, Assassinate), skills
++ * that move the character (Assaulter), combo/charge finishers, and summons. Those use different
++ * packets or need state a bot doesn't have.
++ */
++final class BotSkills {
++    enum Kind { MELEE, RANGED, MAGIC }
++
++    /**
++     * @param weapons weapon types (130..149) that can use it; empty = any
++     * @param range   reach in pixels in front of the character
++     * @param weight  how often it is picked relative to the job's other skills
++     */
++    record Skill(int id, int maxLevel, int[] actions, Kind kind, int mobs, int lines, int range, int[] weapons, int weight,
++                 boolean ultimate) {
++        int tier() {
++            int job = id / 10000;
++            return job % 100 == 0 ? 1 : job % 10 == 0 ? 2 : job % 10 + 2;
++        }
++
++        boolean fits(int weaponType) {
++            if (weapons.length == 0) {
++                return true;
++            }
++            for (int w : weapons) {
++                if (w == weaponType) {
++                    return true;
++                }
++            }
++            return false;
++        }
++
++        /** A skill level a character of this level could plausibly have. */
++        int levelFor(int charLevel) {
++            int learnedAt = switch (tier()) {
++                case 1 -> 10;
++                case 2 -> 30;
++                case 3 -> 70;
++                default -> 120;
++            };
++            return Math.max(1, Math.min(maxLevel, (charLevel - learnedAt) / 2 + 1));
++        }
++    }
++
++    private static final int[] NONE = {};
++    private static final int[] ANY = {};
++    private static final int[] WARRIOR_1H_2H_SWORD_AXE = {130, 131, 140, 141};
++    private static final int[] PAGE = {130, 132, 140, 142};
++    private static final int[] SPEAR = {143};
++    private static final int[] POLEARM = {144};
++    private static final int[] BOW = {145};
++    private static final int[] XBOW = {146};
++    private static final int[] BOWS = {145, 146};
++    private static final int[] CLAW = {147};
++    private static final int[] DAGGER = {133};
++    private static final int[] KNUCKLE = {148};
++    private static final int[] GUN = {149};
++
++    private static Skill s(int id, int maxLevel, int[] actions, Kind kind, int mobs, int lines, int range, int[] weapons, int weight) {
++        return new Skill(id, maxLevel, actions, kind, mobs, lines, range, weapons, weight, false);
++    }
++
++    private static Skill ult(int id, int[] actions, int range) {
++        return new Skill(id, 30, actions, Kind.MAGIC, 15, 1, range, ANY, 1, true);
++    }
++
++    private static final List<Skill> ALL = List.of(
++            // warriors
++            s(1001004, 20, NONE, Kind.MELEE, 1, 1, 80, ANY, 6),                       // Power Strike
++            s(1001005, 20, NONE, Kind.MELEE, 6, 1, 130, ANY, 4),                      // Slash Blast
++            s(1121008, 30, new int[]{62, 63}, Kind.MELEE, 3, 2, 120, WARRIOR_1H_2H_SWORD_AXE, 8), // Brandish
++            s(1221009, 30, new int[]{66}, Kind.MELEE, 1, 1, 90, PAGE, 6),            // Blast
++            s(1311001, 30, NONE, Kind.MELEE, 3, 3, 100, SPEAR, 6),                   // Spear Crusher
++            s(1311002, 30, NONE, Kind.MELEE, 3, 3, 100, POLEARM, 6),                 // Pole Arm Crusher
++            s(1311003, 30, new int[]{13, 14}, Kind.MELEE, 6, 1, 160, SPEAR, 5),      // Spear Fury
++            s(1311004, 30, new int[]{13, 14}, Kind.MELEE, 6, 1, 160, POLEARM, 5),    // Pole Arm Fury
++            s(1311006, 30, new int[]{36}, Kind.MELEE, 15, 1, 250, ANY, 1),           // Dragon Roar
++            // magicians
++            s(2001004, 20, NONE, Kind.MAGIC, 1, 1, 220, ANY, 5),                      // Energy Bolt
++            s(2001005, 20, NONE, Kind.MAGIC, 1, 2, 200, ANY, 6),                      // Magic Claw
++            s(2101004, 30, new int[]{22}, Kind.MAGIC, 1, 1, 260, ANY, 6),            // Fire Arrow
++            s(2101005, 30, new int[]{7}, Kind.MAGIC, 1, 1, 240, ANY, 3),             // Poison Breath
++            s(2111006, 30, new int[]{43}, Kind.MAGIC, 1, 1, 260, ANY, 6),            // Element Composition (F/P)
++            s(2121006, 30, new int[]{40}, Kind.MAGIC, 1, 1, 260, ANY, 4),            // Paralyze
++            ult(2121007, new int[]{59}, 450),                                         // Meteor Shower
++            s(2201004, 30, NONE, Kind.MAGIC, 1, 1, 220, ANY, 5),                      // Cold Beam
++            s(2201005, 30, NONE, Kind.MAGIC, 6, 1, 220, ANY, 5),                      // Thunder Bolt
++            s(2211002, 30, new int[]{45}, Kind.MAGIC, 6, 1, 240, ANY, 6),            // Ice Strike
++            s(2211003, 30, new int[]{44}, Kind.MAGIC, 1, 1, 260, ANY, 4),            // Thunder Spear
++            s(2211006, 30, new int[]{43}, Kind.MAGIC, 1, 1, 260, ANY, 5),            // Element Composition (I/L)
++            s(2221006, 30, new int[]{65}, Kind.MAGIC, 6, 1, 300, ANY, 8),            // Chain Lightning
++            ult(2221007, new int[]{60}, 450),                                         // Blizzard
++            s(2301005, 30, new int[]{22}, Kind.MAGIC, 1, 1, 260, ANY, 6),            // Holy Arrow
++            s(2311004, 30, new int[]{45}, Kind.MAGIC, 6, 1, 220, ANY, 7),            // Shining Ray
++            s(2321007, 30, new int[]{22}, Kind.MAGIC, 1, 1, 300, ANY, 8),            // Angel Ray
++            ult(2321008, new int[]{61}, 450),                                         // Genesis
++            // bowmen
++            s(3001004, 20, NONE, Kind.RANGED, 1, 1, 320, BOWS, 4),                    // Arrow Blow
++            s(3001005, 20, NONE, Kind.RANGED, 1, 2, 320, BOWS, 6),                    // Double Shot
++            s(3101005, 30, NONE, Kind.RANGED, 6, 1, 320, BOW, 5),                     // Arrow Bomb
++            s(3101003, 20, NONE, Kind.MELEE, 6, 1, 90, BOW, 1),                       // Power Knock-Back
++            s(3111006, 30, NONE, Kind.RANGED, 1, 4, 320, BOW, 8),                     // Strafe
++            s(3201005, 30, NONE, Kind.RANGED, 6, 1, 360, XBOW, 6),                    // Iron Arrow
++            s(3211006, 30, NONE, Kind.RANGED, 1, 4, 320, XBOW, 8),                    // Strafe (crossbow)
++            s(3221007, 30, NONE, Kind.RANGED, 1, 1, 360, XBOW, 3),                    // Snipe
++            // thieves
++            s(4001334, 20, new int[]{16, 17}, Kind.MELEE, 1, 2, 80, DAGGER, 6),      // Double Stab
++            s(4001344, 20, NONE, Kind.RANGED, 1, 2, 300, CLAW, 6),                    // Lucky Seven
++            s(4111005, 30, new int[]{51}, Kind.RANGED, 6, 1, 330, CLAW, 7),          // Avenger
++            s(4121007, 30, NONE, Kind.RANGED, 1, 3, 320, CLAW, 8),                    // Triple Throw
++            s(4201005, 30, new int[]{34}, Kind.MELEE, 1, 6, 80, DAGGER, 7),          // Savage Blow
++            s(4221007, 30, new int[]{38}, Kind.MELEE, 4, 2, 120, DAGGER, 8),         // Boomerang Step
++            // pirates
++            s(5001001, 20, new int[]{71}, Kind.MELEE, 1, 1, 80, KNUCKLE, 5),         // Flash Fist
++            s(5001002, 20, new int[]{73}, Kind.MELEE, 6, 1, 100, ANY, 3),            // Somersault Kick
++            s(5001003, 20, new int[]{74}, Kind.RANGED, 1, 2, 300, GUN, 6),           // Double Shot (gun)
++            s(5101002, 20, new int[]{81}, Kind.MELEE, 3, 1, 100, KNUCKLE, 4),        // Backspin Blow
++            s(5101003, 20, new int[]{77}, Kind.MELEE, 1, 2, 80, KNUCKLE, 5),         // Double Uppercut
++            s(5111002, 30, new int[]{78}, Kind.MELEE, 4, 1, 140, KNUCKLE, 6),        // Energy Blast
++            s(5111006, 30, new int[]{114}, Kind.MELEE, 6, 1, 150, KNUCKLE, 5),       // Shockwave
++            s(5121001, 30, new int[]{83}, Kind.MELEE, 6, 1, 200, KNUCKLE, 6),        // Dragon Strike
++            s(5121007, 30, new int[]{91}, Kind.MELEE, 1, 6, 90, KNUCKLE, 6),         // Barrage
++            s(5201001, 20, NONE, Kind.RANGED, 3, 1, 300, GUN, 5),                     // Invisible Shot
++            s(5201004, 20, new int[]{76}, Kind.RANGED, 3, 1, 280, GUN, 3),           // Blank Shot
++            s(5211004, 30, new int[]{92}, Kind.RANGED, 6, 1, 260, GUN, 6),           // Flamethrower
++            s(5211005, 30, new int[]{93}, Kind.RANGED, 6, 1, 260, GUN, 6)            // Ice Splitter
++    );
++
++    private BotSkills() {
++    }
++
++    /** The skills a character of this job (and the jobs before it) could use with this weapon. */
++    static List<Skill> forJob(int job, int weaponType) {
++        List<Skill> out = new ArrayList<>();
++        if (job == 0) {
++            return out;
++        }
++        for (Skill sk : ALL) {
++            int sj = sk.id() / 10000;
++            if (sk.fits(weaponType) && isPathTo(sj, job)) {
++                out.add(sk);
++            }
++        }
++        return out;
++    }
++
++    /** Whether job {@code sj} lies on the advancement path to {@code job} (100 -> 110 -> 111 -> 112). */
++    static boolean isPathTo(int sj, int job) {
++        if (sj / 100 != job / 100) {
++            return false;
++        }
++        if (sj % 100 == 0) {
++            return true;
++        }
++        if (sj / 10 % 10 != job / 10 % 10) {
++            return false;
++        }
++        return sj % 10 <= job % 10;
++    }
++
++    /**
++     * Picks a skill for the next attack, or null for a plain weapon attack. Higher-tier skills come up
++     * more often, the way players lean on their newest skills; ultimates only now and then.
++     */
++    static Skill pick(List<Skill> skills, boolean magician, long now, long ultimateReadyAt) {
++        if (skills.isEmpty()) {
++            return null;
++        }
++        ThreadLocalRandom r = ThreadLocalRandom.current();
++        if (r.nextDouble() < (magician ? 0.05 : 0.2)) {
++            return null; // plain attack
++        }
++        int total = 0;
++        int[] w = new int[skills.size()];
++        for (int k = 0; k < w.length; k++) {
++            Skill sk = skills.get(k);
++            if (sk.ultimate() && now < ultimateReadyAt) {
++                continue;
++            }
++            w[k] = sk.weight() * sk.tier() * sk.tier();
++            total += w[k];
++        }
++        if (total == 0) {
++            return null;
++        }
++        int roll = r.nextInt(total);
++        for (int k = 0; k < w.length; k++) {
++            roll -= w[k];
++            if (roll < 0) {
++                return skills.get(k);
++            }
++        }
++        return null;
++    }
++
++    /** Weapon types (130..149) a job fights with. */
++    static int[] weaponTypes(int job) {
++        int branch = job / 10 % 10;
++        return switch (job / 100) {
++            case 1 -> switch (branch) {
++                case 1 -> new int[]{130, 131, 140, 141};
++                case 2 -> new int[]{130, 132, 140, 142};
++                case 3 -> new int[]{143, 144};
++                default -> new int[]{130, 131, 132, 140, 141, 142, 143, 144};
++            };
++            case 2 -> new int[]{137, 138};
++            case 3 -> branch == 1 ? new int[]{145} : branch == 2 ? new int[]{146} : new int[]{145, 146};
++            case 4 -> branch == 1 ? new int[]{147} : branch == 2 ? new int[]{133} : new int[]{147, 133};
++            case 5 -> branch == 1 ? new int[]{148} : branch == 2 ? new int[]{149} : new int[]{148, 149};
++            default -> new int[]{130, 131, 132, 133};
++        };
++    }
++
++    static List<Skill> all() {
++        return ALL;
 +    }
 +}
 diff --git a/src/main/java/net/server/bots/Json.java b/src/main/java/net/server/bots/Json.java
@@ -2327,12 +2865,456 @@ index 000000000..e395e0ea0
 +        return out;
 +    }
 +}
+diff --git a/src/main/java/net/server/bots/Moves.java b/src/main/java/net/server/bots/Moves.java
+new file mode 100644
+index 000000000..66efc89fd
+--- /dev/null
++++ b/src/main/java/net/server/bots/Moves.java
+@@ -0,0 +1,438 @@
++package net.server.bots;
++
++import java.util.ArrayList;
++import java.util.Comparator;
++import java.util.HashMap;
++import java.util.IdentityHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.PriorityQueue;
++import java.util.function.Predicate;
++
++/**
++ * How a character gets from one platform to another: jumping up or across, dropping down through a
++ * platform, walking off an edge, and climbing ladders and ropes.
++ * <p>
++ * Jumps and falls are simulated with v83 movement physics against the map's footholds, so a link only
++ * exists where a real player could make the same move: it lands on a floor, doesn't pass through a wall,
++ * and doesn't jump up through a platform marked solid. Each link carries the sampled path, which the bot
++ * plays back to other players as one movement packet.
++ * <p>
++ * Pure Java on purpose (no Cosmic types) so it can be tested against real map data.
++ */
++public final class Moves {
++    // v83 physics for a character at 100% speed and 100% jump, in pixels and seconds
++    static final double WALK = 125;
++    static final double JUMP_V = 555;
++    static final double GRAVITY = 2000;
++    static final double MAX_FALL = 670;
++    static final double CLIMB = 90;
++    private static final double DT = 0.010;
++    private static final int SAMPLE_EVERY = 6;      // one path point per 60 ms of air time
++    private static final double MAX_AIR = 2.5;      // seconds; longer than this and it isn't a sensible move
++    private static final int TAKEOFF_SPACING = 16;  // px between takeoff points tried along a platform
++    private static final int KEEP_PER_LINK = 3;     // takeoff points kept per (from, to, kind, direction)
++    /** How far below a rope's end the ground may be and still let a character grab it (by jumping). */
++    private static final int ROPE_REACH = 75;
++
++    private Moves() {
++    }
++
++    public enum Kind { JUMP, DROP, WALK_OFF, CLIMB_UP, CLIMB_DOWN, PORTAL }
++
++    public enum Pose { JUMP, LADDER, ROPE, STAND }
++
++    /** One point of a move: where the character is, how many ms it took to get there from the previous point, and its pose. */
++    public record Step(int x, int y, int ms, Pose pose, int vx, int vy) {}
++
++    /**
++     * A way from one platform to another: walk to {@code fromX} on {@code from}, play {@code steps},
++     * and stand on {@code to} at {@code toX}. {@code dir} is -1 (left), 0 or 1 (right).
++     */
++    public record Link(Platforms.Chain from, Platforms.Chain to, Kind kind, int fromX, int toX, int dir,
++                       List<Step> steps, int durationMs) {}
++
++    // ---------------------------------------------------------------- building the links
++
++    static Map<Platforms.Chain, List<Link>> compute(Platforms p, List<Platforms.Seg> segs, List<Platforms.Rope> ropes,
++                                                    List<Platforms.InnerPortal> portals) {
++        Map<Integer, Platforms.Chain> chainOfSeg = new HashMap<>();
++        for (Platforms.Chain c : p.chains()) {
++            for (Platforms.Seg s : c.segments()) {
++                chainOfSeg.put(s.id(), c);
++            }
++        }
++        List<Platforms.Seg> floors = new ArrayList<>();
++        List<Platforms.Seg> walls = new ArrayList<>();
++        for (Platforms.Seg s : segs) {
++            if (chainOfSeg.containsKey(s.id())) {
++                floors.add(s);
++            } else if (s.x1() == s.x2()) {
++                walls.add(s);
++            }
++        }
++        List<Grip> grips = new ArrayList<>();
++        for (Platforms.Rope r : ropes) {
++            Platforms.Chain top = r.upperFloor() ? topOf(p, r) : null;
++            if (top != null) {
++                grips.add(new Grip(r, top));
++            }
++        }
++        Air air = new Air(index(floors), index(walls), chainOfSeg, grips);
++
++        Map<Platforms.Chain, Map<String, List<Link>>> found = new IdentityHashMap<>();
++        for (Platforms.Chain a : p.chains()) {
++            Map<String, List<Link>> mine = found.computeIfAbsent(a, k -> new HashMap<>());
++            List<Integer> xs = new ArrayList<>();
++            for (int x = a.minX + 4; x <= a.maxX - 4; x += TAKEOFF_SPACING) {
++                xs.add(x);
++            }
++            if (a.length() > 8) {
++                xs.add(a.maxX - 4);
++            }
++            for (int x : xs) {
++                int y = a.yAt(x);
++                add(mine, air.fly(a, Kind.JUMP, x, y, 0, -JUMP_V, null));
++                add(mine, air.fly(a, Kind.JUMP, x, y, -WALK, -JUMP_V, null));
++                add(mine, air.fly(a, Kind.JUMP, x, y, WALK, -JUMP_V, null));
++                // the same jumps, holding up to catch a rope on the way
++                add(mine, air.grab(a, x, y, -WALK));
++                add(mine, air.grab(a, x, y, WALK));
++                if (!a.segAt(x).noDrop()) {
++                    add(mine, air.fly(a, Kind.DROP, x, y, 0, 0, a));
++                }
++            }
++            add(mine, air.fly(a, Kind.WALK_OFF, a.minX, a.yAt(a.minX), -WALK, 0, a));
++            add(mine, air.fly(a, Kind.WALK_OFF, a.maxX, a.yAt(a.maxX), WALK, 0, a));
++        }
++        for (Grip g : grips) {
++            climbs(p, g, air, found);
++        }
++        for (Platforms.InnerPortal ip : portals) {
++            Platforms.Chain a = p.chainAt(ip.x(), ip.y(), 40);
++            Platforms.Chain b = p.chainAt(ip.toX(), ip.toY(), 40);
++            if (a == null || b == null || a == b) {
++                continue;
++            }
++            int tx = Math.max(b.minX, Math.min(b.maxX, ip.toX()));
++            Link l = new Link(a, b, Kind.PORTAL, Math.max(a.minX, Math.min(a.maxX, ip.x())), tx, 0,
++                    List.of(new Step(tx, b.yAt(tx), 300, Pose.STAND, 0, 0)), 300);
++            found.computeIfAbsent(a, k -> new HashMap<>()).computeIfAbsent("portal" + ip.x() + "/" + ip.y(), k -> new ArrayList<>()).add(l);
++        }
++
++        Map<Platforms.Chain, List<Link>> out = new IdentityHashMap<>();
++        for (Platforms.Chain a : p.chains()) {
++            List<Link> list = new ArrayList<>();
++            for (List<Link> options : found.getOrDefault(a, Map.of()).values()) {
++                options.sort(Comparator.comparingInt(Link::fromX));
++                // keep a few takeoff points spread along the platform
++                int n = options.size();
++                int keep = Math.min(KEEP_PER_LINK, n);
++                for (int k = 0; k < keep; k++) {
++                    list.add(options.get(keep == 1 ? n / 2 : k * (n - 1) / (keep - 1)));
++                }
++            }
++            out.put(a, List.copyOf(list));
++        }
++        return out;
++    }
++
++    private static void add(Map<String, List<Link>> mine, Link l) {
++        if (l == null || l.to() == l.from()) {
++            return;
++        }
++        mine.computeIfAbsent(System.identityHashCode(l.to()) + "/" + l.kind() + "/" + l.dir(), k -> new ArrayList<>()).add(l);
++    }
++
++    /** A ladder or rope that leads up onto a platform. */
++    private record Grip(Platforms.Rope rope, Platforms.Chain top) {
++        Pose hold() {
++            return rope.ladder() ? Pose.LADDER : Pose.ROPE;
++        }
++
++        int topY() {
++            return top.yAt(rope.x());
++        }
++
++        int gripTop() {
++            return Math.max(rope.top(), topY()) + 8;
++        }
++
++        /** Climbs from y to the top and steps off onto the platform. */
++        void finishUp(List<Step> out, int fromY) {
++            climb(out, rope.x(), fromY, gripTop(), hold());
++            out.add(new Step(rope.x(), topY(), 180, Pose.STAND, 0, 0));
++        }
++    }
++
++    private static Platforms.Chain topOf(Platforms p, Platforms.Rope r) {
++        for (Platforms.Chain c : p.chains()) {
++            if (r.x() >= c.minX && r.x() <= c.maxX && Math.abs(c.yAt(r.x()) - r.top()) <= 10) {
++                return c;
++            }
++        }
++        return null;
++    }
++
++    /**
++     * Ladder and rope links: up from the platform at its foot (hopping to reach it if it hangs a little
++     * above the ground), and down from the top, letting go at the bottom and falling to whatever is below.
++     */
++    private static void climbs(Platforms p, Grip g, Air air, Map<Platforms.Chain, Map<String, List<Link>>> found) {
++        Platforms.Rope r = g.rope();
++        int x = r.x();
++        Platforms.Chain bottom = null;
++        int ground = 0;
++        for (Platforms.Chain c : p.chains()) {
++            if (c == g.top() || x < c.minX || x > c.maxX) {
++                continue;
++            }
++            int y = c.yAt(x);
++            if (y >= r.bottom() - 5 && y <= r.bottom() + ROPE_REACH && (bottom == null || y < ground)) {
++                bottom = c;
++                ground = y;
++            }
++        }
++        if (bottom != null) {
++            int grabY = Math.min(ground, r.bottom());
++            List<Step> up = new ArrayList<>();
++            if (ground - grabY > 6) {
++                up.add(new Step(x, grabY, (int) (1000 * (ground - grabY) / JUMP_V) + 60, Pose.JUMP, 0, (int) -JUMP_V));
++            }
++            g.finishUp(up, grabY);
++            put(found, new Link(bottom, g.top(), Kind.CLIMB_UP, x, x, 0, List.copyOf(up), total(up)), "rope" + x + "up");
++        }
++
++        // down: grab it from the top, climb to the bottom, let go
++        List<Step> down = new ArrayList<>();
++        down.add(new Step(x, g.gripTop(), 180, g.hold(), 0, 0));
++        climb(down, x, g.gripTop(), r.bottom(), g.hold());
++        Link fall = air.fly(g.top(), Kind.CLIMB_DOWN, x, r.bottom(), 0, 0, g.top());
++        if (fall != null && fall.to() != g.top()) {
++            down.addAll(fall.steps());
++            put(found, new Link(g.top(), fall.to(), Kind.CLIMB_DOWN, x, fall.toX(), 0, List.copyOf(down), total(down)), "rope" + x + "down");
++        }
++    }
++
++    private static void put(Map<Platforms.Chain, Map<String, List<Link>>> found, Link l, String key) {
++        found.computeIfAbsent(l.from(), k -> new HashMap<>()).computeIfAbsent(key, k -> new ArrayList<>()).add(l);
++    }
++
++    private static void climb(List<Step> out, int x, int fromY, int toY, Pose hold) {
++        int dir = toY < fromY ? -1 : 1;
++        int y = fromY;
++        while (y != toY) {
++            int next = Math.abs(toY - y) <= 45 ? toY : y + dir * 45;
++            int ms = (int) Math.max(30, 1000 * Math.abs(next - y) / CLIMB);
++            out.add(new Step(x, next, ms, hold, 0, (int) (dir * CLIMB)));
++            y = next;
++        }
++    }
++
++    private static int total(List<Step> steps) {
++        int t = 0;
++        for (Step s : steps) {
++            t += s.ms();
++        }
++        return t;
++    }
++
++    private static final int BUCKET = 64;
++
++    /** Segments by 64 px column, so a step only looks at the footholds near it. */
++    private static Map<Integer, List<Platforms.Seg>> index(List<Platforms.Seg> segs) {
++        Map<Integer, List<Platforms.Seg>> out = new HashMap<>();
++        for (Platforms.Seg s : segs) {
++            for (int b = Math.floorDiv(Math.min(s.x1(), s.x2()), BUCKET); b <= Math.floorDiv(Math.max(s.x1(), s.x2()), BUCKET); b++) {
++                out.computeIfAbsent(b, k -> new ArrayList<>()).add(s);
++            }
++        }
++        return out;
++    }
++
++    private static List<Platforms.Seg> near(Map<Integer, List<Platforms.Seg>> idx, double x) {
++        return idx.getOrDefault(Math.floorDiv((int) Math.floor(x), BUCKET), List.of());
++    }
++
++    /** Ballistic flight against the map's floors and walls. */
++    private record Air(Map<Integer, List<Platforms.Seg>> floors, Map<Integer, List<Platforms.Seg>> walls, Map<Integer, Platforms.Chain> chainOfSeg,
++                       List<Grip> grips) {
++        /** A jump that catches a rope or ladder in mid-air and climbs it to the platform at its top, or null. */
++        Link grab(Platforms.Chain from, double x, double y, double vx) {
++            List<Step> steps = new ArrayList<>();
++            int startX = (int) Math.round(x);
++            double vy = -JUMP_V;
++            double t = 0;
++            int n = 0;
++            int lastMs = 0;
++            while (t < MAX_AIR) {
++                double nx = x + vx * DT;
++                vy = Math.min(MAX_FALL, vy + GRAVITY * DT);
++                double ny = y + vy * DT;
++                t += DT;
++                n++;
++                if (hitsWall(x, y, nx, ny) || (vy < 0 && bonks(x, y, nx, ny))) {
++                    return null;
++                }
++                for (Grip g : grips) {
++                    int rx = g.rope().x();
++                    boolean crosses = (x < rx && nx >= rx) || (x > rx && nx <= rx);
++                    if (crosses && g.top() != from && ny >= g.rope().top() + 20 && ny <= g.rope().bottom()) {
++                        int gy = (int) Math.round(ny);
++                        int ms = (int) Math.round(t * 1000);
++                        steps.add(new Step(rx, gy, Math.max(10, ms - lastMs), Pose.JUMP, (int) vx, (int) vy));
++                        g.finishUp(steps, gy);
++                        return new Link(from, g.top(), Kind.CLIMB_UP, startX, rx, vx < 0 ? -1 : 1, List.copyOf(steps), total(steps));
++                    }
++                }
++                if (vy > 0 && landing(x, y, nx, ny, null) != null) {
++                    return null; // came down on a floor before reaching any rope
++                }
++                x = nx;
++                y = ny;
++                if (n % SAMPLE_EVERY == 0) {
++                    int ms = (int) Math.round(t * 1000);
++                    steps.add(new Step((int) Math.round(x), (int) Math.round(y), ms - lastMs, Pose.JUMP, (int) vx, (int) vy));
++                    lastMs = ms;
++                }
++            }
++            return null;
++        }
++
++        Link fly(Platforms.Chain from, Kind kind, double x, double y, double vx, double vy, Platforms.Chain skip) {
++            List<Step> steps = new ArrayList<>();
++            int startX = (int) Math.round(x);
++            double t = 0;
++            int n = 0;
++            int lastMs = 0;
++            Pose pose = Pose.JUMP;
++            while (t < MAX_AIR) {
++                double nx = x + vx * DT;
++                vy = Math.min(MAX_FALL, vy + GRAVITY * DT);
++                double ny = y + vy * DT;
++                t += DT;
++                n++;
++                if (hitsWall(x, y, nx, ny)) {
++                    return null;
++                }
++                if (vy < 0 && bonks(x, y, nx, ny)) {
++                    return null;
++                }
++                if (vy > 0) {
++                    Platforms.Seg land = landing(x, y, nx, ny, skip);
++                    if (land != null) {
++                        Platforms.Chain to = chainOfSeg.get(land.id());
++                        int lx = (int) Math.round(Math.max(to.minX, Math.min(to.maxX, nx)));
++                        int ly = to.yAt(lx);
++                        int ms = (int) Math.round(t * 1000);
++                        steps.add(new Step(lx, ly, Math.max(10, ms - lastMs), pose, (int) vx, (int) vy));
++                        steps.add(new Step(lx, ly, 30, Pose.STAND, 0, 0));
++                        int dir = vx < 0 ? -1 : vx > 0 ? 1 : 0;
++                        return new Link(from, to, kind, startX, lx, dir, List.copyOf(steps), ms + 30);
++                    }
++                }
++                x = nx;
++                y = ny;
++                if (n % SAMPLE_EVERY == 0) {
++                    int ms = (int) Math.round(t * 1000);
++                    steps.add(new Step((int) Math.round(x), (int) Math.round(y), ms - lastMs, pose, (int) vx, (int) vy));
++                    lastMs = ms;
++                }
++            }
++            return null;
++        }
++
++        private boolean hitsWall(double x, double y, double nx, double ny) {
++            List<Platforms.Seg> ws = new ArrayList<>(near(walls, x));
++            if (Math.floorDiv((int) Math.floor(nx), BUCKET) != Math.floorDiv((int) Math.floor(x), BUCKET)) {
++                ws.addAll(near(walls, nx));
++            }
++            for (Platforms.Seg w : ws) {
++                double wx = w.x1();
++                boolean crosses = (x <= wx && nx > wx) || (x >= wx && nx < wx);
++                if (!crosses || x == nx) {
++                    continue;
++                }
++                double f = (wx - x) / (nx - x);
++                double cy = y + (ny - y) * f;
++                if (cy >= Math.min(w.y1(), w.y2()) && cy <= Math.max(w.y1(), w.y2())) {
++                    return true;
++                }
++            }
++            return false;
++        }
++
++        private boolean bonks(double x, double y, double nx, double ny) {
++            for (Platforms.Seg s : near(floors, nx)) {
++                if (!s.noThrough() || nx < s.x1() || nx > s.x2()) {
++                    continue;
++                }
++                double sy = s.yAt(nx);
++                if (y >= sy && ny <= sy) {
++                    return true;
++                }
++            }
++            return false;
++        }
++
++        /** The highest floor the step from (x,y) to (nx,ny) comes down onto, or null. */
++        private Platforms.Seg landing(double x, double y, double nx, double ny, Platforms.Chain skip) {
++            Platforms.Seg best = null;
++            double bestY = Double.MAX_VALUE;
++            for (Platforms.Seg s : near(floors, nx)) {
++                if (nx < s.x1() || nx > s.x2()) {
++                    continue;
++                }
++                if (skip != null && chainOfSeg.get(s.id()) == skip) {
++                    continue;
++                }
++                double sy = s.yAt(nx);
++                double before = s.yAt(Math.max(s.x1(), Math.min(s.x2(), x)));
++                if (y <= before + 0.5 && ny >= sy && sy < bestY) {
++                    best = s;
++                    bestY = sy;
++                }
++            }
++            return best;
++        }
++    }
++
++    // ---------------------------------------------------------------- finding a route
++
++    /**
++     * The quickest series of links from {@code start} (standing at x) to any platform {@code goal} accepts,
++     * at most {@code maxHops} links long, or null when there is none. Walking along a platform counts too.
++     */
++    public static List<Link> route(Map<Platforms.Chain, List<Link>> graph, Platforms.Chain start, double x,
++                                   Predicate<Platforms.Chain> goal, int maxHops) {
++        record Node(Platforms.Chain chain, double x, double cost, int hops, Node prev, Link via) {}
++        Map<Platforms.Chain, Double> best = new IdentityHashMap<>();
++        PriorityQueue<Node> open = new PriorityQueue<>(Comparator.comparingDouble(Node::cost));
++        open.add(new Node(start, x, 0, 0, null, null));
++        best.put(start, 0.0);
++        while (!open.isEmpty()) {
++            Node n = open.poll();
++            if (n.cost() > best.getOrDefault(n.chain(), Double.MAX_VALUE)) {
++                continue;
++            }
++            if (n.chain() != start && goal.test(n.chain())) {
++                List<Link> path = new ArrayList<>();
++                for (Node k = n; k.via() != null; k = k.prev()) {
++                    path.add(0, k.via());
++                }
++                return path;
++            }
++            if (n.hops() >= maxHops) {
++                continue;
++            }
++            for (Link l : graph.getOrDefault(n.chain(), List.of())) {
++                double c = n.cost() + Math.abs(l.fromX() - n.x()) / WALK * 1000 + l.durationMs() + 400;
++                if (c < best.getOrDefault(l.to(), Double.MAX_VALUE)) {
++                    best.put(l.to(), c);
++                    open.add(new Node(l.to(), l.toX(), c, n.hops() + 1, n, l));
++                }
++            }
++        }
++        return null;
++    }
++}
 diff --git a/src/main/java/net/server/bots/Platforms.java b/src/main/java/net/server/bots/Platforms.java
 new file mode 100644
-index 000000000..169e2e6e9
+index 000000000..1b4e49f4d
 --- /dev/null
 +++ b/src/main/java/net/server/bots/Platforms.java
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,211 @@
 +package net.server.bots;
 +
 +import java.util.ArrayList;
@@ -2356,7 +3338,11 @@ index 000000000..169e2e6e9
 +    /** Steeper than this (dy/dx) and a character can't walk it. */
 +    private static final double MAX_SLOPE = 1.2;
 +
-+    public record Seg(int id, int x1, int y1, int x2, int y2, int prev, int next) {
++    public record Seg(int id, int x1, int y1, int x2, int y2, int prev, int next, boolean noDrop, boolean noThrough) {
++        public Seg(int id, int x1, int y1, int x2, int y2, int prev, int next) {
++            this(id, x1, y1, x2, y2, prev, next, false, false);
++        }
++
 +        boolean isFloor() {
 +            return x1 < x2 && Math.abs((double) (y2 - y1) / (x2 - x1)) <= MAX_SLOPE;
 +        }
@@ -2416,10 +3402,46 @@ index 000000000..169e2e6e9
 +        }
 +    }
 +
-+    private final List<Chain> chains;
++    /** A ladder or rope: x, its top and bottom y, and whether its top lets you step off onto a platform. */
++    public record Rope(int x, int top, int bottom, boolean ladder, boolean upperFloor) {}
 +
-+    private Platforms(List<Chain> chains) {
++    /** A portal that takes you somewhere else on the same map (the "press up" portals between floors). */
++    public record InnerPortal(int x, int y, int toX, int toY) {}
++
++    private final List<Chain> chains;
++    private final List<Seg> segs;
++    private volatile Map<Chain, List<Moves.Link>> links;
++
++    private Platforms(List<Chain> chains, List<Seg> segs) {
 +        this.chains = chains;
++        this.segs = segs;
++    }
++
++    /** Ways to get from each platform to the others (jumps, drops, ladders, ropes and portals). Worked out once, then cached. */
++    public synchronized Map<Chain, List<Moves.Link>> links() {
++        if (links == null) {
++            links = Moves.compute(this, segs, ropes, portals);
++        }
++        return links;
++    }
++
++    /** The links if they have been worked out already, otherwise null (never blocks). */
++    public Map<Chain, List<Moves.Link>> linksIfReady() {
++        return links;
++    }
++
++    private List<Rope> ropes = List.of();
++    private List<InnerPortal> portals = List.of();
++
++    public static Platforms build(List<Seg> all, List<Rope> ropes) {
++        return build(all, ropes, List.of());
++    }
++
++    public static Platforms build(List<Seg> all, List<Rope> ropes, List<InnerPortal> portals) {
++        Platforms p = build(all);
++        p.ropes = List.copyOf(ropes);
++        p.portals = List.copyOf(portals);
++        return p;
 +    }
 +
 +    public List<Chain> chains() {
@@ -2501,7 +3523,7 @@ index 000000000..169e2e6e9
 +                chains.add(new Chain(run));
 +            }
 +        }
-+        return new Platforms(chains);
++        return new Platforms(chains, List.copyOf(all));
 +    }
 +}
 diff --git a/src/main/java/server/life/Monster.java b/src/main/java/server/life/Monster.java
