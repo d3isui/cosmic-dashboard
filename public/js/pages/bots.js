@@ -117,12 +117,58 @@ function Where({ draft, set, maps, reloadMaps }) {
   <//>`;
 }
 
+const PRICE_CHOICES = [['cheap', 'Cheap', 'Close to NPC value, so bots help players gear up'],
+  ['fair', 'Fair', 'A fair market: about 2 to 6 times NPC value, more for prized scrolls and gear'],
+  ['steep', 'Old-GMS steep', 'Classic FM inflation: the good scrolls and gear cost millions']];
+const STOCK_CHOICES = [['equipment', 'Equipment'], ['scrolls', 'Scrolls'], ['potions', 'Potions and ammo'], ['etc', 'Ores and etc.']];
+
+function FreeMarket({ draft, set, channelCount, live }) {
+  const m = draft.market;
+  const sm = (patch) => set({ ...draft, market: { ...m, ...patch } });
+  const rooms = Math.max(0, m.roomTo - m.roomFrom + 1);
+  const chans = Array.from({ length: channelCount }, (_, i) => i + 1);
+  const perCh = chans.map((c) => [c, m.enabled ? rooms * Math.round(m.shopsPerRoom * Math.min(1, draft.channels[c] ?? 0)) : 0]);
+  const room = (k, label) => html`<input type="number" min="1" max="22" value=${m[k]} style="width:60px" aria-label=${label}
+    onChange=${(e) => sm({ [k]: Math.max(1, Math.min(22, Math.round(+e.target.value || 1))) })} />`;
+  const price = PRICE_CHOICES.find(([k]) => k === m.prices) || PRICE_CHOICES[1];
+  const mk = live?.market;
+  return html`<${Win} title="Free Market sellers">
+    <div class="stack" style="gap:12px">
+      <label class="check"><input type="checkbox" checked=${m.enabled} onChange=${(e) => sm({ enabled: e.target.checked })} />Bots run shops in the Free Market that players can buy from</label>
+      <div class="row small" style="gap:6px">In rooms ${room('roomFrom', 'First Free Market room')} to ${room('roomTo', 'Last Free Market room')} (rooms go up to 22)</div>
+      <label class="field">Shops per room
+        <span class="row" style="gap:6px;flex-wrap:nowrap"><input type="range" min="0" max="16" step="1" value=${m.shopsPerRoom} class="grow" onInput=${(e) => sm({ shopsPerRoom: +e.target.value })} /><span class="num" style="width:28px;text-align:right">${m.shopsPerRoom}</span></span>
+        <span class="small muted">Each room fits about 13 to 21 shops, so leave some space for players' own. Scaled by each channel's slider above (100% = all of them).</span>
+      </label>
+      <label class="field">Storefronts
+        <span class="row" style="gap:6px;flex-wrap:nowrap"><input type="range" min="0" max="1" step="0.05" value=${m.merchantShare} class="grow" onInput=${(e) => sm({ merchantShare: +e.target.value })} /><span class="num small" style="width:270px;text-align:right">${Math.round(m.merchantShare * 100)}% hired merchants, ${100 - Math.round(m.merchantShare * 100)}% player shops</span></span>
+      </label>
+      <div class="field">Prices
+        <div class="row" style="gap:8px"><div class="seg" role="group" aria-label="Price level">${PRICE_CHOICES.map(([k, l]) => html`<button class=${m.prices === k ? 'on' : ''} onClick=${() => sm({ prices: k })}>${l}</button>`)}</div>
+        <span class="small muted">${price[2]}</span></div>
+      </div>
+      <div class="field">They sell
+        <div class="row" style="gap:16px">${STOCK_CHOICES.map(([k, l]) => html`<label class="check"><input type="checkbox" checked=${!!m.stock[k]} onChange=${(e) => sm({ stock: { ...m.stock, [k]: e.target.checked } })} />${l}</label>`)}</div>
+      </div>
+      <div class="row small" style="gap:14px">
+        ${perCh.map(([c, n]) => html`<span>Ch ${c}: ${n ? html`about <b>${fmt(n)}</b> shops` : html`<span class="muted">none</span>`}</span>`)}
+        ${mk ? html`<span class="grow"></span><span class="muted">Open now: <b>${fmt(mk.shops)}</b> (${fmt(mk.merchants)} merchants, ${fmt(mk.playerShops)} player shops), ${fmt(mk.bundlesSold)} sold to players</span>` : null}
+      </div>
+      <p class="small muted" style="margin:0">Shops run for a while, then close and new ones open with fresh stock. Changing prices or stock replaces every shop. Bot shops never touch the database: their stock isn't saved and Fredrick doesn't hold anything for them. Mesos players spend go to the bot.</p>
+    </div>
+  <//>`;
+}
+
 function Chat({ draft, set }) {
   const area = (k, label) => html`<label class="field grow">${label}
     <textarea rows="9" value=${draft.chat[k].join('\n')} onChange=${(e) => set({ ...draft, chat: { ...draft.chat, [k]: e.target.value.split('\n').map((x) => x.trim()).filter(Boolean) } })}></textarea>
     <span class="small muted">One message per line, up to 70 characters. ${draft.chat[k].length} lines.</span></label>`;
+  const shop = draft.market.chat;
   return html`<${Win} title="What bots say">
     <div class="row" style="align-items:flex-start;gap:14px">${area('town', 'In towns')}${area('grind', 'While hunting')}</div>
+    <label class="field" style="margin-top:12px">Shopkeepers in the Free Market
+      <textarea rows="5" value=${shop.join('\n')} onChange=${(e) => set({ ...draft, market: { ...draft.market, chat: e.target.value.split('\n').map((x) => x.trim()).filter(Boolean) } })}></textarea>
+      <span class="small muted">Bots standing at player shops say one of these now and then. ${shop.length} lines.</span></label>
   <//>`;
 }
 
@@ -201,6 +247,7 @@ export function Bots() {
       <${Behaviour} draft=${draft} set=${set} />
     </div>
     <${Where} draft=${draft} set=${set} maps=${m.data} />
+    <${FreeMarket} draft=${draft} set=${set} channelCount=${channelCount} live=${serverOk ? live : null} />
     <div class="grid g2" style="align-items:start">
       <${Chat} draft=${draft} set=${set} />
       <${LiveBots} live=${serverOk ? live : null} />

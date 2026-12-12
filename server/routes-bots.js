@@ -7,6 +7,7 @@ const cfg = require('./config');
 const S = require('./services');
 const search = require('./search');
 const conf = require('./configfile');
+const market = require('./market');
 
 const FILE = path.join(cfg.dataDir, 'bots.json');
 
@@ -130,13 +131,19 @@ function defaults() {
     channels: { 1: 1, 2: 0.3, 3: 0 },
     towns, grind: search.ready() ? autoPickGrind(REGIONS_DEFAULT, 60) : {},
     chat: DEFAULT_CHAT, behavior: DEFAULT_BEHAVIOR,
+    market: market.marketDefaults(),
   };
 }
 
 function load() {
   try {
     const s = JSON.parse(fs.readFileSync(FILE, 'utf8'));
-    return { ...defaults(), ...s, behavior: { ...DEFAULT_BEHAVIOR, ...(s.behavior || {}) } };
+    const md = market.marketDefaults();
+    return {
+      ...defaults(), ...s,
+      behavior: { ...DEFAULT_BEHAVIOR, ...(s.behavior || {}) },
+      market: { ...md, ...(s.market || {}), stock: { ...md.stock, ...(s.market?.stock || {}) } },
+    };
   } catch {
     return defaults();
   }
@@ -189,6 +196,7 @@ function buildPlan(s) {
     version: s.version, enabled: s.enabled, channels: s.channels, maps,
     equips: gearPool(), hair, face, chairs,
     chat: s.chat, behavior: s.behavior,
+    market: market.buildMarket(search.idx(), s.market, search.idx().builtAt || 0),
   };
 }
 
@@ -204,7 +212,11 @@ function summary(s) {
   for (const [ch, d] of Object.entries(s.channels)) {
     per[ch] = [...towns, ...grind].reduce((a, m) => a + Math.round(m.count * d), 0);
   }
-  return { towns: towns.length, grindMaps: grind.length, perChannel: per };
+  const m = s.market || market.marketDefaults();
+  const rooms = Math.max(0, (m.roomTo || 0) - (m.roomFrom || 0) + 1);
+  const shops = {};
+  for (const [ch, d] of Object.entries(s.channels)) shops[ch] = m.enabled ? rooms * Math.round(m.shopsPerRoom * Math.min(1, d)) : 0;
+  return { towns: towns.length, grindMaps: grind.length, perChannel: per, shopsPerChannel: shops };
 }
 
 // keep the server in sync: after a game-server restart its bot plan is empty, so push ours again
@@ -250,6 +262,7 @@ module.exports = function botRoutes(app, audit) {
       if (b.grind) s.grind = sanitizeMaps(b.grind);
       if (b.chat) s.chat = { town: lines(b.chat.town, cur.chat.town), grind: lines(b.chat.grind, cur.chat.grind) };
       if (b.behavior) s.behavior = { ...cur.behavior, ...pickNumbers(b.behavior) };
+      if (b.market) s.market = market.sanitizeMarket(b.market, cur.market);
       if (Array.isArray(b.regions)) s.regions = b.regions.map(String);
       if (b.huntingMaps !== undefined) s.huntingMaps = Math.max(0, Math.min(400, Math.round(+b.huntingMaps || 0)));
       s.version = Date.now();

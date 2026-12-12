@@ -1575,10 +1575,10 @@ index 000000000..f7ad33ea7
 +}
 diff --git a/src/main/java/net/server/bots/BotConfig.java b/src/main/java/net/server/bots/BotConfig.java
 new file mode 100644
-index 000000000..7380871cc
+index 000000000..82400f448
 --- /dev/null
 +++ b/src/main/java/net/server/bots/BotConfig.java
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,224 @@
 +package net.server.bots;
 +
 +import java.util.ArrayList;
@@ -1597,6 +1597,35 @@ index 000000000..7380871cc
 +    /** cls bitmask: 1 beginner, 2 warrior, 4 magician, 8 bowman, 16 thief, 32 pirate. wt: weapon type (itemId / 10000), 0 for armor. */
 +    public record Gear(int id, String slot, int level, int cls, int weaponType) {}
 +
++    /**
++     * One line of a shop's stock: {@code price} is per bundle of {@code stack} (per item for equipment),
++     * already set by the dashboard's price level; the server adds a little variation.
++     */
++    public record Stock(int id, int price, int stack, int bundlesMin, int bundlesMax, boolean equip) {}
++
++    /** A kind of shop (say, "Warrior gear lv 31-40" or "scrolls"): its sign texts and what it may stock. */
++    public record Theme(String key, int weight, List<String> titles, List<Stock> items, int minItems, int maxItems) {}
++
++    /** Free Market seller bots. */
++    public static final class Market {
++        public boolean enabled = false;
++        public List<Integer> rooms = new ArrayList<>();
++        public int shopsPerRoom = 8;
++        public double merchantShare = 0.6;
++        public int lifetimeMinMin = 30;
++        public int lifetimeMaxMin = 150;
++        public List<Theme> themes = new ArrayList<>();
++        public List<String> chat = new ArrayList<>(List.of("come check my shop!", "selling stuff cheap"));
++        public int[] merchantItems = {5030000};
++        public int[] shopItems = {5140000};
++        /** Changes when anything that decides stock changes, so open shops are replaced. */
++        public String stockKey = "";
++
++        public int shopsFor(int channel, double density) {
++            return (int) Math.round(shopsPerRoom * Math.min(1, density));
++        }
++    }
++
 +    public long version;
 +    public boolean enabled;
 +    /** Density multiplier per channel number (1-based, applies to every world). Missing = 0. */
@@ -1608,6 +1637,7 @@ index 000000000..7380871cc
 +    public int[] faceMale = {20000, 20001, 20002};
 +    public int[] faceFemale = {21000, 21001, 21002};
 +    public int[] chairs = {3010000};
++    public Market market = new Market();
 +    public List<String> townChat = new ArrayList<>(List.of("hi", "lol", "anyone selling pots?"));
 +    public List<String> grindChat = new ArrayList<>(List.of("ugh", "almost lvl", "nice drop"));
 +
@@ -1675,6 +1705,58 @@ index 000000000..7380871cc
 +            c.grindChat = grind;
 +        }
 +
++        Map<String, Object> mk = Json.obj(o.get("market"));
++        Market m = c.market;
++        m.enabled = Json.bool(mk.get("enabled"), false);
++        for (int id : Json.ints(mk.get("rooms"))) {
++            if (id >= 910000001 && id <= 910000022 && !m.rooms.contains(id)) {
++                m.rooms.add(id);
++            }
++        }
++        m.shopsPerRoom = clamp(Json.num(mk.get("shopsPerRoom"), m.shopsPerRoom), 0, 16);
++        m.merchantShare = Math.max(0, Math.min(1, Json.dbl(mk.get("merchantShare"), m.merchantShare)));
++        m.lifetimeMinMin = clamp(Json.num(mk.get("lifetimeMinMin"), m.lifetimeMinMin), 5, 1440);
++        m.lifetimeMaxMin = clamp(Json.num(mk.get("lifetimeMaxMin"), m.lifetimeMaxMin), m.lifetimeMinMin, 1440);
++        m.merchantItems = nonEmpty(filter(Json.ints(mk.get("merchantItems")), 503), m.merchantItems);
++        m.shopItems = nonEmpty(filter(Json.ints(mk.get("shopItems")), 514), m.shopItems);
++        m.stockKey = Json.str(mk.get("stockKey"), "");
++        List<String> mchat = Json.strings(mk.get("chat"));
++        if (!mchat.isEmpty()) {
++            m.chat = mchat;
++        }
++        for (Object x : Json.arr(mk.get("themes"))) {
++            Map<String, Object> t = Json.obj(x);
++            List<Stock> items = new ArrayList<>();
++            for (Object y : Json.arr(t.get("items"))) {
++                Map<String, Object> it = Json.obj(y);
++                int id = Json.num(it.get("id"), 0);
++                int price = Json.num(it.get("price"), 0);
++                if (id <= 0 || price <= 0) {
++                    continue;
++                }
++                boolean equip = id / 1000000 == 1;
++                int stack = equip ? 1 : clamp(Json.num(it.get("stack"), 1), 1, 2000);
++                int bMin = equip ? 1 : clamp(Json.num(it.get("bmin"), 1), 1, 100);
++                int bMax = equip ? 1 : clamp(Json.num(it.get("bmax"), bMin), bMin, 100);
++                // a listing holds at most 2000 of something, like a player's
++                bMax = Math.max(1, Math.min(bMax, 2000 / stack));
++                bMin = Math.min(bMin, bMax);
++                items.add(new Stock(id, price, stack, bMin, bMax, equip));
++            }
++            List<String> titles = new ArrayList<>();
++            for (String title : Json.strings(t.get("titles"))) {
++                if (!title.isBlank()) {
++                    titles.add(title.length() > 24 ? title.substring(0, 24) : title);
++                }
++            }
++            if (items.isEmpty() || titles.isEmpty()) {
++                continue;
++            }
++            int min = clamp(Json.num(t.get("min"), 4), 1, 16);
++            int max = clamp(Json.num(t.get("max"), 12), min, 16);
++            m.themes.add(new Theme(Json.str(t.get("key"), "shop"), clamp(Json.num(t.get("weight"), 1), 1, 10000), titles, items, min, max));
++        }
++
 +        Map<String, Object> b = Json.obj(o.get("behavior"));
 +        c.chatMinSec = clamp(Json.num(b.get("chatMinSec"), c.chatMinSec), 5, 3600);
 +        c.chatMaxSec = clamp(Json.num(b.get("chatMaxSec"), c.chatMaxSec), c.chatMinSec, 7200);
@@ -1710,6 +1792,10 @@ index 000000000..7380871cc
 +
 +    private static int[] nonEmpty(int[] a, int[] def) {
 +        return a.length > 0 ? a : def;
++    }
++
++    private static int[] filter(int[] ids, int prefix) {
++        return java.util.Arrays.stream(ids).filter(i -> i / 10000 == prefix).toArray();
 +    }
 +
 +    public int desiredCount(MapPlan plan, int channel) {
@@ -2025,10 +2111,10 @@ index 000000000..10d5b4a4f
 +}
 diff --git a/src/main/java/net/server/bots/BotManager.java b/src/main/java/net/server/bots/BotManager.java
 new file mode 100644
-index 000000000..7a87bea57
+index 000000000..4a7bb75d1
 --- /dev/null
 +++ b/src/main/java/net/server/bots/BotManager.java
-@@ -0,0 +1,367 @@
+@@ -0,0 +1,378 @@
 +package net.server.bots;
 +
 +import client.Character;
@@ -2072,6 +2158,7 @@ index 000000000..7a87bea57
 +    private static final BotManager INSTANCE = new BotManager();
 +
 +    private final List<Bot> bots = new ArrayList<>();
++    private final BotMarket market = new BotMarket();
 +    private final Map<Integer, Platforms> platformCache = new ConcurrentHashMap<>();
 +    private final AtomicInteger nextId = new AtomicInteger(ID_BASE);
 +    private volatile BotConfig config;
@@ -2152,6 +2239,7 @@ index 000000000..7a87bea57
 +            retire(b);
 +        }
 +        bots.clear();
++        market.closeAll();
 +    }
 +
 +    private void retire(Bot b) {
@@ -2197,6 +2285,7 @@ index 000000000..7a87bea57
 +                it.remove();
 +            }
 +        }
++        market.tick(now, cfg);
 +    }
 +
 +    private void reconcileSafe() {
@@ -2250,6 +2339,13 @@ index 000000000..7a87bea57
 +                    }
 +                }
 +            }
++        }
++
++        try {
++            market.reconcile(cfg, now, nextId::getAndIncrement, (id, m) -> platformCache.computeIfAbsent(id, k -> platformsOf(k, m)));
++        } catch (Exception e) {
++            lastError = "market: " + e;
++            log.warn("Bot market failed", e);
 +        }
 +    }
 +
@@ -2393,7 +2489,462 @@ index 000000000..7a87bea57
 +        out.put("perChannel", perChannel);
 +        out.put("perMap", perMap);
 +        out.put("bots", list);
++        out.put("market", market.status());
 +        return out;
++    }
++}
+diff --git a/src/main/java/net/server/bots/BotMarket.java b/src/main/java/net/server/bots/BotMarket.java
+new file mode 100644
+index 000000000..f81eca096
+--- /dev/null
++++ b/src/main/java/net/server/bots/BotMarket.java
+@@ -0,0 +1,417 @@
++package net.server.bots;
++
++import client.Character;
++import client.inventory.Equip;
++import client.inventory.Item;
++import net.server.Server;
++import net.server.channel.Channel;
++import net.server.world.World;
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
++import provider.Data;
++import provider.DataProvider;
++import provider.DataProviderFactory;
++import provider.DataTool;
++import provider.wz.WZFiles;
++import server.ItemInformationProvider;
++import server.maps.HiredMerchant;
++import server.maps.MapObject;
++import server.maps.MapObjectType;
++import server.maps.MapleMap;
++import server.maps.PlayerShop;
++import server.maps.PlayerShopItem;
++import tools.PacketCreator;
++
++import java.awt.Point;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.HashMap;
++import java.util.Iterator;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.ConcurrentHashMap;
++import java.util.concurrent.ThreadLocalRandom;
++import java.util.function.BiFunction;
++import java.util.function.IntSupplier;
++
++/**
++ * Free Market seller bots: in each configured room, per channel, a number of shops run by bots. Some
++ * are player shops (a bot character standing behind a shop sign), the rest hired merchants. Players
++ * visit and buy from them like any shop; the buyer's mesos go to the bot. Shops close after a while,
++ * or when sold out, and new ones open with fresh stock, so the market turns over.
++ * <p>
++ * Called by {@link BotManager} from its own loops, under its lock.
++ */
++final class BotMarket {
++    private static final Logger log = LoggerFactory.getLogger(BotMarket.class);
++    private static final int SPACING = MarketRules.SPACING;
++    private static final int OPENS_PER_CYCLE = 6;
++
++    private static final class Shop {
++        final int world;
++        final int channel;
++        final int mapId;
++        final MarketRules.Spot spot;
++        final Character owner;
++        final MapleMap map;
++        final PlayerShop playerShop;
++        final BotMerchant merchant;
++        final long expiresAt;
++        final int initialBundles;
++        long nextChat;
++        boolean closed;
++
++        Shop(int world, int channel, int mapId, MarketRules.Spot spot, Character owner, MapleMap map, PlayerShop playerShop,
++             BotMerchant merchant, long expiresAt, int initialBundles, long nextChat) {
++            this.world = world;
++            this.channel = channel;
++            this.mapId = mapId;
++            this.spot = spot;
++            this.owner = owner;
++            this.map = map;
++            this.playerShop = playerShop;
++            this.merchant = merchant;
++            this.expiresAt = expiresAt;
++            this.initialBundles = initialBundles;
++            this.nextChat = nextChat;
++        }
++
++        List<PlayerShopItem> items() {
++            return merchant != null ? merchant.getItems() : playerShop.getItems();
++        }
++
++        int bundlesLeft() {
++            int n = 0;
++            for (PlayerShopItem it : items()) {
++                if (it.isExist()) {
++                    n += it.getBundles();
++                }
++            }
++            return n;
++        }
++
++        /** Closed by the game itself (a player shop closes when it sells out). */
++        boolean closedByGame() {
++            return playerShop != null && owner.getPlayerShop() != playerShop;
++        }
++
++        boolean hasVisitors() {
++            byte[] info = merchant != null ? merchant.getShopRoomInfo() : playerShop.getShopRoomInfo();
++            return merchant != null ? merchant.isOpen() && info[0] > 0 : info[0] > 0;
++        }
++    }
++
++    private final List<Shop> shops = new ArrayList<>();
++    private final Map<Integer, List<MarketRules.Spot>> spotCache = new ConcurrentHashMap<>();
++    private String stockKey = "";
++    private long bundlesSold;
++    private long shopsOpened;
++
++    // ---------------------------------------------------------------- loops
++
++    void reconcile(BotConfig cfg, long now, IntSupplier ids, BiFunction<Integer, MapleMap, Platforms> platforms) {
++        BotConfig.Market m = cfg.market;
++        if (!m.enabled || m.themes.isEmpty() || m.rooms.isEmpty()) {
++            closeAll();
++            return;
++        }
++        if (!m.stockKey.equals(stockKey)) {
++            closeAll(); // prices or stock changed: replace every shop
++            stockKey = m.stockKey;
++        }
++
++        for (Iterator<Shop> it = shops.iterator(); it.hasNext(); ) {
++            Shop s = it.next();
++            boolean soldOut = s.bundlesLeft() == 0;
++            boolean expired = now >= s.expiresAt && !s.hasVisitors();
++            if (s.closedByGame() || soldOut || expired) {
++                close(s);
++                it.remove();
++            }
++        }
++
++        Map<String, List<Shop>> have = new HashMap<>();
++        for (Shop s : shops) {
++            have.computeIfAbsent(s.world + "/" + s.channel + "/" + s.mapId, k -> new ArrayList<>()).add(s);
++        }
++        int budget = OPENS_PER_CYCLE;
++        for (World w : Server.getInstance().getWorlds()) {
++            for (Channel ch : w.getChannels()) {
++                int want = m.shopsFor(ch.getId(), cfg.channelDensity.getOrDefault(ch.getId(), 0.0));
++                for (int room : m.rooms) {
++                    List<Shop> list = have.getOrDefault(w.getId() + "/" + ch.getId() + "/" + room, List.of());
++                    for (int k = list.size() - 1; k >= want; k--) {
++                        Shop s = list.get(k);
++                        if (!s.hasVisitors()) {
++                            close(s);
++                            shops.remove(s);
++                        }
++                    }
++                    for (int k = list.size(); k < want && budget > 0; k++) {
++                        budget--;
++                        try {
++                            if (!open(cfg, w, ch, room, now, ids, platforms)) {
++                                break; // no free spot in this room
++                            }
++                        } catch (Exception e) {
++                            log.warn("Bots: could not open a shop in map {}", room, e);
++                            break;
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    /** Shopkeepers standing at player shops now and then advertise. */
++    void tick(long now, BotConfig cfg) {
++        List<String> lines = cfg.market.chat;
++        if (lines.isEmpty()) {
++            return;
++        }
++        ThreadLocalRandom r = ThreadLocalRandom.current();
++        for (Shop s : shops) {
++            if (s.playerShop == null || s.closed || now < s.nextChat) {
++                continue;
++            }
++            s.nextChat = now + 90_000 + r.nextInt(240_000);
++            String line = lines.get(r.nextInt(lines.size()));
++            s.map.broadcastMessage(PacketCreator.getChatText(s.owner.getId(), line, false, 0));
++        }
++    }
++
++    void closeAll() {
++        for (Shop s : shops) {
++            close(s);
++        }
++        shops.clear();
++    }
++
++    Map<String, Object> status() {
++        Map<String, Object> out = new LinkedHashMap<>();
++        Map<String, Integer> perChannel = new LinkedHashMap<>();
++        int merchants = 0;
++        long soldNow = 0;
++        for (Shop s : shops) {
++            perChannel.merge(s.world + "-" + s.channel, 1, Integer::sum);
++            if (s.merchant != null) {
++                merchants++;
++            }
++            soldNow += Math.max(0, s.initialBundles - s.bundlesLeft());
++        }
++        out.put("shops", shops.size());
++        out.put("merchants", merchants);
++        out.put("playerShops", shops.size() - merchants);
++        out.put("perChannel", perChannel);
++        out.put("bundlesSold", bundlesSold + soldNow);
++        out.put("opened", shopsOpened);
++        return out;
++    }
++
++    // ---------------------------------------------------------------- opening and closing
++
++    private boolean open(BotConfig cfg, World w, Channel ch, int room, long now, IntSupplier ids,
++                         BiFunction<Integer, MapleMap, Platforms> platforms) {
++        BotConfig.Market m = cfg.market;
++        MapleMap map = ch.getMapFactory().getMap(room);
++        if (map == null) {
++            return false;
++        }
++        MarketRules.Spot spot = freeSpot(room, map, platforms);
++        if (spot == null) {
++            return false;
++        }
++        ThreadLocalRandom r = ThreadLocalRandom.current();
++        BotConfig.Theme theme = pickTheme(m.themes);
++        List<PlayerShopItem> stock = makeStock(theme);
++        if (stock.isEmpty()) {
++            return true; // nothing valid in this theme right now; try again next cycle
++        }
++        BotFactory.Built built = BotFactory.create(cfg, ids.getAsInt(), w.getId(), ch.getId(), 20 + r.nextInt(121));
++        if (built == null) {
++            return false;
++        }
++        Character chr = built.chr();
++        chr.setPosition(new Point(spot.x(), spot.y()));
++        chr.setMap(map);
++        chr.setMapId(room);
++        String title = theme.titles().get(r.nextInt(theme.titles().size()));
++        int bundles = 0;
++        for (PlayerShopItem it : stock) {
++            bundles += it.getBundles();
++        }
++        long lifetime = 60_000L * (m.lifetimeMinMin + r.nextInt(m.lifetimeMaxMin - m.lifetimeMinMin + 1));
++
++        Shop shop;
++        if (r.nextDouble() < m.merchantShare) {
++            BotMerchant hm = new BotMerchant(chr, title, m.merchantItems[r.nextInt(m.merchantItems.length)]);
++            for (PlayerShopItem it : stock) {
++                hm.addItem(it);
++            }
++            hm.setOpen(true);
++            map.addMapObject(hm);
++            map.broadcastMessage(PacketCreator.spawnHiredMerchantBox(hm));
++            w.registerHiredMerchant(hm);
++            ch.addHiredMerchant(chr.getId(), hm);
++            shop = new Shop(w.getId(), ch.getId(), room, spot, chr, map, null, hm, now + lifetime, bundles, Long.MAX_VALUE);
++        } else {
++            chr.setStance(r.nextBoolean() ? 4 : 5);
++            map.addBot(chr);
++            PlayerShop ps = new PlayerShop(chr, title, m.shopItems[r.nextInt(m.shopItems.length)]);
++            for (PlayerShopItem it : stock) {
++                ps.addItem(it);
++            }
++            chr.setPlayerShop(ps);
++            map.addMapObject(ps);
++            ps.setOpen(true);
++            map.broadcastMessage(PacketCreator.updatePlayerShopBox(ps));
++            w.registerPlayerShop(ps);
++            shop = new Shop(w.getId(), ch.getId(), room, spot, chr, map, ps, null, now + lifetime, bundles,
++                    now + 30_000 + r.nextInt(240_000));
++        }
++        shops.add(shop);
++        shopsOpened++;
++        return true;
++    }
++
++    private void close(Shop s) {
++        if (s.closed) {
++            return;
++        }
++        s.closed = true;
++        bundlesSold += Math.max(0, s.initialBundles - s.bundlesLeft());
++        try {
++            if (s.merchant != null) {
++                if (s.merchant.getMap() != null) {
++                    s.merchant.forceClose(); // removes the sign, sends visitors out, unregisters it
++                }
++                Channel ch = Server.getInstance().getChannel(s.world, s.channel);
++                if (ch != null) {
++                    ch.removeHiredMerchant(s.owner.getId());
++                }
++            } else {
++                World w = Server.getInstance().getWorld(s.world);
++                if (w != null) {
++                    w.unregisterPlayerShop(s.playerShop);
++                }
++                if (s.owner.getPlayerShop() == s.playerShop) {
++                    s.playerShop.setOpen(false);
++                    s.playerShop.closeShop(); // sends visitors out, removes the sign
++                }
++                s.owner.setPlayerShop(null);
++                s.map.removeMapObject(s.playerShop);
++                s.map.removeBot(s.owner);
++            }
++        } catch (Exception e) {
++            log.warn("Bots: closing a shop in map {} failed", s.mapId, e);
++        } finally {
++            BotFactory.releaseName(s.owner.getName());
++        }
++    }
++
++    // ---------------------------------------------------------------- where shops go
++
++    /** A spot in the room that's clear of other shops (bot or player) and portals, or null. */
++    private MarketRules.Spot freeSpot(int room, MapleMap map, BiFunction<Integer, MapleMap, Platforms> platforms) {
++        List<MarketRules.Spot> all = spotCache.computeIfAbsent(room, id -> spotsOf(id, platforms.apply(id, map)));
++        List<MarketRules.Spot> free = new ArrayList<>();
++        for (MarketRules.Spot sp : all) {
++            Point p = new Point(sp.x(), sp.y());
++            List<MapObject> near = map.getMapObjectsInRange(p, (double) SPACING * SPACING,
++                    List.of(MapObjectType.HIRED_MERCHANT, MapObjectType.SHOP));
++            if (near.isEmpty()) {
++                free.add(sp);
++            }
++        }
++        if (free.isEmpty()) {
++            return null;
++        }
++        return free.get(ThreadLocalRandom.current().nextInt(free.size()));
++    }
++
++    /** Every spot a shop could stand in this room, at least SPACING apart and clear of portals. */
++    static List<MarketRules.Spot> spotsOf(int room, Platforms p) {
++        List<int[]> portals = new ArrayList<>();
++        try {
++            DataProvider source = DataProviderFactory.getDataProvider(WZFiles.MAP);
++            Data data = source.getData("Map/Map9/" + String.format("%09d", room) + ".img");
++            Data pd = data.getChildByPath("portal");
++            if (pd != null) {
++                for (Data d : pd) {
++                    if (DataTool.getInt("pt", d, 0) != 0) {
++                        portals.add(new int[]{DataTool.getInt("x", d, 0), DataTool.getInt("y", d, 0)});
++                    }
++                }
++            }
++        } catch (Exception e) {
++            log.warn("Bots: could not read portals of map {}", room, e);
++        }
++        return MarketRules.spots(p, portals);
++    }
++
++    // ---------------------------------------------------------------- stock
++
++    private static BotConfig.Theme pickTheme(List<BotConfig.Theme> themes) {
++        int total = 0;
++        for (BotConfig.Theme t : themes) {
++            total += t.weight();
++        }
++        int roll = ThreadLocalRandom.current().nextInt(total);
++        for (BotConfig.Theme t : themes) {
++            roll -= t.weight();
++            if (roll < 0) {
++                return t;
++            }
++        }
++        return themes.get(0);
++    }
++
++    private static List<PlayerShopItem> makeStock(BotConfig.Theme theme) {
++        ThreadLocalRandom r = ThreadLocalRandom.current();
++        ItemInformationProvider ii = ItemInformationProvider.getInstance();
++        List<BotConfig.Stock> pool = new ArrayList<>(theme.items());
++        Collections.shuffle(pool, r);
++        int want = theme.minItems() + r.nextInt(theme.maxItems() - theme.minItems() + 1);
++        List<PlayerShopItem> out = new ArrayList<>();
++        for (BotConfig.Stock s : pool) {
++            if (out.size() >= want) {
++                break;
++            }
++            if (ii.getName(s.id()) == null) {
++                continue; // not in this server's data
++            }
++            Item item;
++            double quality = 1;
++            if (s.equip()) {
++                Item base = ii.getEquipById(s.id());
++                if (!(base instanceof Equip e)) {
++                    continue;
++                }
++                Equip ref = (Equip) ii.getEquipById(s.id());
++                if (r.nextDouble() < 0.85) {
++                    ii.randomizeStats(e);
++                }
++                quality = quality(e, ref);
++                item = e;
++            } else {
++                item = new Item(s.id(), (short) 0, (short) s.stack());
++            }
++            int bundles = s.bundlesMin() + r.nextInt(s.bundlesMax() - s.bundlesMin() + 1);
++            long price = MarketRules.nice(Math.round(s.price() * quality * (0.9 + r.nextDouble() * 0.25)));
++            out.add(new PlayerShopItem(item, (short) bundles, (int) Math.max(1, Math.min(2_000_000_000L, price))));
++        }
++        return out;
++    }
++
++    /** How much better (or worse) than the item's base stats a randomized equip came out, as a price factor. */
++    static double quality(Equip e, Equip ref) {
++        double score = 3.0 * (e.getWatk() - ref.getWatk() + e.getMatk() - ref.getMatk())
++                + (e.getStr() - ref.getStr() + e.getDex() - ref.getDex() + e.getInt() - ref.getInt() + e.getLuk() - ref.getLuk())
++                + 0.3 * (e.getAcc() - ref.getAcc() + e.getAvoid() - ref.getAvoid())
++                + 0.5 * (e.getSpeed() - ref.getSpeed() + e.getJump() - ref.getJump())
++                + 0.1 * (e.getWdef() - ref.getWdef() + e.getMdef() - ref.getMdef())
++                + 0.02 * (e.getHp() - ref.getHp() + e.getMp() - ref.getMp());
++        return Math.max(0.75, Math.min(2.5, 1 + 0.08 * score));
++    }
++}
+diff --git a/src/main/java/net/server/bots/BotMerchant.java b/src/main/java/net/server/bots/BotMerchant.java
+new file mode 100644
+index 000000000..037b060ef
+--- /dev/null
++++ b/src/main/java/net/server/bots/BotMerchant.java
+@@ -0,0 +1,25 @@
++package net.server.bots;
++
++import client.Character;
++import server.maps.HiredMerchant;
++
++/**
++ * A hired merchant run by a bot. It works like any other merchant for players (they can visit it,
++ * buy from it, and find it with Owl of Minerva), but it lives only in memory: its items are never
++ * written to the merchant tables, so nothing of it is left for Fredrick or the database when it
++ * closes.
++ * <p>
++ * Two other database writes in {@link HiredMerchant} (paying a sale into the owner's merchant mesos,
++ * and clearing the owner's "has merchant" flag on close) target the bot's character id, which has no
++ * row, so they change nothing.
++ */
++final class BotMerchant extends HiredMerchant {
++    BotMerchant(Character owner, String description, int itemId) {
++        super(owner, description, itemId);
++    }
++
++    @Override
++    public void saveItems(boolean shutdown) {
++        // bot stock is never persisted
 +    }
 +}
 diff --git a/src/main/java/net/server/bots/BotSkills.java b/src/main/java/net/server/bots/BotSkills.java
@@ -2863,6 +3414,68 @@ index 000000000..e395e0ea0
 +            }
 +        }
 +        return out;
++    }
++}
+diff --git a/src/main/java/net/server/bots/MarketRules.java b/src/main/java/net/server/bots/MarketRules.java
+new file mode 100644
+index 000000000..3a10037f8
+--- /dev/null
++++ b/src/main/java/net/server/bots/MarketRules.java
+@@ -0,0 +1,56 @@
++package net.server.bots;
++
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.List;
++
++/** Placement and pricing rules for bot shops. Pure Java, so the tests can run them on real maps. */
++public final class MarketRules {
++    /** The server refuses a new shop within ~152 px of another (squared range 23000); keep a little more. */
++    public static final int SPACING = 165;
++    /** ...and within 120 px of a portal. */
++    public static final int PORTAL_GAP = 130;
++
++    public record Spot(int x, int y) {}
++
++    private MarketRules() {
++    }
++
++    /** Every spot a shop could stand on: on a floor, at least SPACING apart, and clear of the given portals. */
++    public static List<Spot> spots(Platforms p, List<int[]> portals) {
++        List<Spot> out = new ArrayList<>();
++        for (Platforms.Chain c : p.walkable(60)) {
++            for (int x = c.minX + 30; x <= c.maxX - 30; x += 10) {
++                int y = c.yAt(x);
++                boolean ok = true;
++                for (Spot s : out) {
++                    if (Math.hypot(s.x() - x, s.y() - y) < SPACING) {
++                        ok = false;
++                        break;
++                    }
++                }
++                for (int[] q : portals) {
++                    if (ok && Math.hypot(q[0] - x, q[1] - y) < PORTAL_GAP) {
++                        ok = false;
++                    }
++                }
++                if (ok) {
++                    out.add(new Spot(x, y));
++                }
++            }
++        }
++        return Collections.unmodifiableList(out);
++    }
++
++    /** Rounds a price the way people price things: 347,812 -> 350,000; 1,234 -> 1,200; 87 -> 87. */
++    public static long nice(long p) {
++        if (p < 100) {
++            return Math.max(1, p);
++        }
++        long step = 1;
++        while (p / step >= 100) {
++            step *= 10;
++        }
++        return Math.round((double) p / step) * step;
 +    }
 +}
 diff --git a/src/main/java/net/server/bots/Moves.java b/src/main/java/net/server/bots/Moves.java
@@ -3588,10 +4201,10 @@ index 79bf2db71..0e69281a6 100644
          if (p1.y != p2.y) {
              throw new IllegalArgumentException();
 diff --git a/src/main/java/server/maps/MapleMap.java b/src/main/java/server/maps/MapleMap.java
-index 9ab159af1..ab78b639c 100644
+index 9ab159af1..780d6fab1 100644
 --- a/src/main/java/server/maps/MapleMap.java
 +++ b/src/main/java/server/maps/MapleMap.java
-@@ -2597,6 +2597,46 @@ public class MapleMap {
+@@ -2597,6 +2597,47 @@ public class MapleMap {
      }
      */
  
@@ -3610,6 +4223,7 @@ index 9ab159af1..ab78b639c 100644
 +            chrWLock.unlock();
 +        }
 +        chr.setMapId(mapid);
++        chr.setMap(this);
 +        if (chrSize == 1 && !hasItemMonitor()) {
 +            startItemMonitor();
 +            aggroMonitor.startAggroCoordinator();

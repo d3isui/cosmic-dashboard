@@ -46,8 +46,9 @@ jobs:
         run: |
           B=cosmic/src/main/java/net/server/bots
           M=cosmic/wz/Map.wz/Map
-          javac -d /tmp/bt $B/Json.java $B/BotConfig.java $B/Platforms.java $B/Moves.java $B/BotSkills.java server-patch/tests/*.java
+          javac -d /tmp/bt $B/Json.java $B/BotConfig.java $B/Platforms.java $B/Moves.java $B/BotSkills.java $B/MarketRules.java server-patch/tests/*.java
           java -cp /tmp/bt ConfigTest
           java -cp /tmp/bt PlatformsTest $M/Map1/104040000.img.xml $M/Map2/211010000.img.xml $M/Map1/100000000.img.xml $M/Map2/220000000.img.xml
           java -cp /tmp/bt MovesTest $M/Map1/104040000.img.xml $M/Map1/104040002.img.xml $M/Map1/101010100.img.xml $M/Map1/103000101.img.xml $M/Map1/105050200.img.xml $M/Map2/220070000.img.xml $M/Map1/100000000.img.xml
           java -cp /tmp/bt net.server.bots.SkillsTest
+          java -cp /tmp/bt MarketTest $M/Map9/910000001.img.xml $M/Map9/910000007.img.xml $M/Map9/910000013.img.xml $M/Map9/910000018.img.xml $M/Map9/910000022.img.xml
