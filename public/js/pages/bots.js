@@ -1,4 +1,4 @@
-import { html, useState, useEffect, useMemo, useApi, api, post, Win, act, toast, confirmBox, fmt } from '../lib.js';
+import { html, useState, useEffect, useMemo, useApi, api, post, Win, act, toast, confirmBox, fmt, Sprite } from '../lib.js';
 import { MapPicker } from './teleport.js';
 
 const JOB_CLASS = (job) => ['Beginner', 'Warrior', 'Magician', 'Bowman', 'Thief', 'Pirate'][Math.floor(job / 100) % 10] || 'Beginner';
@@ -122,6 +122,78 @@ const PRICE_CHOICES = [['cheap', 'Cheap', 'Close to NPC value, so bots help play
   ['steep', 'Old-GMS steep', 'Classic FM inflation: the good scrolls and gear cost millions']];
 const STOCK_CHOICES = [['equipment', 'Equipment'], ['scrolls', 'Scrolls'], ['potions', 'Potions and ammo'], ['etc', 'Ores and etc.']];
 
+// Keep items out of bot shops, or fix what bot shops charge for them.
+function ItemRules({ m, sm }) {
+  const exclude = m.exclude || [];
+  const overrides = m.priceOverrides || {};
+  const ids = [...new Set([...exclude, ...Object.keys(overrides).map(Number)])];
+  const [q, setQ] = useState('');
+  const [hits, setHits] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [known, setKnown] = useState({});
+  const remember = (rows) => setKnown((k) => ({ ...k, ...Object.fromEntries(rows.map((r) => [r.id, r])) }));
+
+  // details (name, default price) for the items that already have a rule
+  const missing = ids.filter((id) => !known[id] || known[id].prices !== m.prices);
+  useEffect(() => {
+    if (!missing.length) return;
+    api(`/bots/market/items?ids=${missing.join(',')}&prices=${m.prices}`).then((r) => remember(r.rows.map((x) => ({ ...x, prices: m.prices }))), () => {});
+  }, [missing.join(','), m.prices]);
+  useEffect(() => {
+    if (q.trim().length < 2) { setHits([]); setTotal(0); return; }
+    const t = setTimeout(() => api(`/bots/market/items?q=${encodeURIComponent(q.trim())}&prices=${m.prices}`)
+      .then((r) => { setHits(r.rows); setTotal(r.total); }, () => setHits([])), 250);
+    return () => clearTimeout(t);
+  }, [q, m.prices]);
+
+  const setRule = (id, { ex, price }) => {
+    const nextEx = ex === undefined ? exclude : ex ? [...new Set([...exclude, id])] : exclude.filter((x) => x !== id);
+    const nextPo = { ...overrides };
+    if (price === null) delete nextPo[id];
+    else if (price !== undefined) nextPo[id] = price;
+    sm({ exclude: nextEx, priceOverrides: nextPo });
+  };
+  const add = (r, kind) => {
+    remember([{ ...r, prices: m.prices }]);
+    if (kind === 'exclude') setRule(r.id, { ex: true, price: null });
+    else setRule(r.id, { ex: false, price: overrides[r.id] ?? r.price ?? 1 });
+    setQ('');
+    setHits([]);
+  };
+  const def = (r) => (r?.sold ? html`${fmt(r.price)} <span class="muted">${r.unit}</span>` : html`<span class="muted">${r?.why ? `not sold: ${r.why}` : 'not sold'}</span>`);
+  const rows = ids.map((id) => known[id] || { id, name: `#${id}`, kind: 'items' }).sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+
+  return html`<div class="field">Item rules
+    <span class="small muted">Keep items out of bot shops, or set the price bot shops charge. Your prices are charged exactly, at any price level. Saving a change replaces the open shops.</span>
+    <div class="picker" style="max-width:640px">
+      <input type="search" value=${q} onInput=${(e) => setQ(e.target.value)} placeholder="Find an item by name or id" aria-label="Find an item by name or id" />
+      ${hits.length ? html`<ul class="picker-list">${hits.map((r) => html`<li><div class="row" style="gap:8px;padding:4px 6px;flex-wrap:nowrap">
+          <${Sprite} kind=${r.kind} id=${r.id} />
+          <span class="grow" style="min-width:0"><b>${r.name}</b> <span class="small muted">#${r.id}${r.level ? ` · Lv ${r.level}` : ''}</span><br /><span class="small">${def(r)}</span></span>
+          <button class="btn sm" disabled=${exclude.includes(r.id)} onClick=${() => add(r, 'exclude')}>${exclude.includes(r.id) ? 'Excluded' : 'Exclude'}</button>
+          <button class="btn sm" disabled=${!r.sold} title=${r.sold ? '' : 'Bot shops never stock this'} onClick=${() => add(r, 'price')}>Set price</button>
+        </div></li>`)}
+        ${total > hits.length ? html`<li class="small muted" style="padding:4px 8px">${fmt(total - hits.length)} more; type more of the name.</li>` : null}</ul>`
+        : q.trim().length >= 2 ? html`<div class="small muted" style="padding:4px 2px">No items match.</div>` : null}
+    </div>
+    ${rows.length ? html`<div style="max-height:320px;overflow:auto;margin-top:6px"><table class="tbl small">
+      <thead><tr><th>Item</th><th>Usual price</th><th>Rule</th><th></th></tr></thead>
+      <tbody>${rows.map((r) => {
+        const ex = exclude.includes(r.id);
+        return html`<tr class=${ex ? 'off' : ''}>
+          <td><div class="ent"><${Sprite} kind=${r.kind} id=${r.id} /><span><b>${r.name}</b> <span class="muted">#${r.id}</span></span></div></td>
+          <td>${def(r)}</td>
+          <td>${ex ? html`<span class="tag bad">Excluded</span>` : html`<span class="row" style="gap:6px;flex-wrap:nowrap">
+              <input type="number" min="1" max="2000000000" step="1" value=${overrides[r.id] ?? ''} style="width:130px" aria-label=${`Price for ${r.name}`}
+                onChange=${(e) => { const v = Math.round(+e.target.value); setRule(r.id, { price: v >= 1 ? Math.min(2e9, v) : null }); }} />
+              <span class="small muted">${r.unit || 'each'}</span></span>`}</td>
+          <td style="white-space:nowrap;text-align:right"><button class="btn sm" onClick=${() => setRule(r.id, { ex: false, price: null })}>Remove</button></td>
+        </tr>`;
+      })}</tbody></table></div>`
+      : html`<span class="small muted">No rules yet: shops stock everything the choices above allow, at the usual prices.</span>`}
+  </div>`;
+}
+
 function FreeMarket({ draft, set, channelCount, live }) {
   const m = draft.market;
   const sm = (patch) => set({ ...draft, market: { ...m, ...patch } });
@@ -150,6 +222,7 @@ function FreeMarket({ draft, set, channelCount, live }) {
       <div class="field">They sell
         <div class="row" style="gap:16px">${STOCK_CHOICES.map(([k, l]) => html`<label class="check"><input type="checkbox" checked=${!!m.stock[k]} onChange=${(e) => sm({ stock: { ...m.stock, [k]: e.target.checked } })} />${l}</label>`)}</div>
       </div>
+      <${ItemRules} m=${m} sm=${sm} />
       <div class="row small" style="gap:14px">
         ${perCh.map(([c, n]) => html`<span>Ch ${c}: ${n ? html`about <b>${fmt(n)}</b> shops` : html`<span class="muted">none</span>`}</span>`)}
         ${mk ? html`<span class="grow"></span><span class="muted">Open now: <b>${fmt(mk.shops)}</b> (${fmt(mk.merchants)} merchants, ${fmt(mk.playerShops)} player shops), ${fmt(mk.bundlesSold)} sold to players</span>` : null}

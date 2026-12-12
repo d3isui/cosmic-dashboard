@@ -108,6 +108,20 @@ function grindCandidates(regions) {
 }
 
 /** The densest maps in each 10-level bracket, spread so every level range gets some. */
+/** Why bot shops don't sell something, in a few words. */
+function notSold(it, kind, m) {
+  if (it.cash) return 'cash item';
+  if (it.quest) return 'quest item';
+  if (it.untradeable) return "can't be traded";
+  if (it.oneOfAKind) return 'one of a kind';
+  if (it.timeLimited || it.expireOnLogout) return 'expires';
+  const kindOf = kind === 'equips' ? 'equipment'
+    : it.category === 'Equip Scroll' ? 'scrolls'
+      : ['Potion', 'Arrow', 'Throwing Star', 'Bullet'].includes(it.category) ? 'potions' : 'etc';
+  if (!m.stock?.[kindOf]) return 'that stock is switched off';
+  return 'not in any shop theme';
+}
+
 function autoPickGrind(regions, total) {
   const brackets = {};
   for (const c of grindCandidates(regions)) (brackets[Math.min(19, Math.floor((c.avg - 1) / 10))] ??= []).push(c);
@@ -252,6 +266,43 @@ module.exports = function botRoutes(app, audit) {
   });
 
   // save settings (and push them live if bots are on)
+  // Free Market item rules: find items (by name or id) and show what bot shops would charge for them
+  let cat = { key: '', map: new Map() };
+  const catalogFor = (m) => {
+    const idx = search.idx();
+    const key = `${m.prices}|${JSON.stringify(m.stock)}|${idx.builtAt || 0}`;
+    if (cat.key !== key) cat = { key, map: market.catalog(idx, m) };
+    return cat.map;
+  };
+  app.get('/api/bots/market/items', (req, res) => {
+    const idx = search.idx();
+    const s = load();
+    // the page may be showing a price level it hasn't saved yet
+    const m = market.PRICE_LEVELS[req.query.prices] ? { ...s.market, prices: req.query.prices } : s.market;
+    const pool = catalogFor(m);
+    const excluded = new Set(m.exclude || []);
+    const row = (it, kind) => {
+      const c = pool.get(it.id);
+      return {
+        id: it.id, name: it.name, kind, level: it.reqLevel || 0,
+        sold: !!c, price: c ? c.price : null, unit: c ? c.unit : (it.category === 'Throwing Star' || it.category === 'Bullet' ? 'per set' : 'each'),
+        excluded: excluded.has(it.id), override: m.priceOverrides?.[it.id] ?? null,
+        why: c ? null : notSold(it, kind, m),
+      };
+    };
+    const all = [...idx.equips.map((e) => [e, 'equips']), ...idx.items.map((i) => [i, 'items'])];
+    if (req.query.ids !== undefined) {
+      const want = new Set(String(req.query.ids).split(',').map(Number).filter(Boolean));
+      return res.json({ rows: all.filter(([it]) => want.has(it.id)).map(([it, k]) => row(it, k)) });
+    }
+    const q = String(req.query.q || '').trim().toLowerCase();
+    if (q.length < 2) return res.json({ rows: [] });
+    const asId = /^\d+$/.test(q) ? +q : null;
+    const hits = all.filter(([it]) => (asId ? String(it.id).startsWith(q) : (it.name || '').toLowerCase().includes(q)));
+    hits.sort(([a], [b]) => (pool.has(b.id) - pool.has(a.id)) || (a.name || '').localeCompare(b.name || ''));
+    res.json({ rows: hits.slice(0, 30).map(([it, k]) => row(it, k)), total: hits.length });
+  });
+
   app.put('/api/bots/settings', async (req, res, next) => {
     try {
       const cur = load();

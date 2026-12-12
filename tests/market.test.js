@@ -120,3 +120,57 @@ test('room range and settings are clamped', () => {
   assert.equal(s.stock.equipment, true);
   assert.deepEqual(s.chat.map((x) => x.length), [2, 70]);
 });
+
+test('item rules: excluded items disappear everywhere, fixed prices are exact and marked', () => {
+  const mk = M.buildMarket(idx, settings({
+    exclude: [2040804, 1302000],
+    priceOverrides: { 2000002: 99, 2070006: 1_500_000, 1302001: 77_777, 4000000: 4 },
+  }), 1);
+  const lines = allItems(mk);
+  assert.ok(!lines.some((i) => i.id === 2040804 || i.id === 1302000), 'excluded items are gone, mixed shop included');
+  const one = (id) => lines.find((i) => i.id === id);
+  const white = one(2000002);
+  assert.equal(white.price, 99 * white.stack, 'potions: price each x stack');
+  assert.equal(white.fixed, true);
+  assert.equal(one(2070006).price, 1_500_000, 'stars: price per set');
+  assert.equal(one(1302001).price, 77_777, 'equipment: exact');
+  assert.equal(one(4000000).price, 4 * one(4000000).stack);
+  assert.ok(!one(2000000).fixed, 'other items keep the usual pricing');
+  // the same rules at another price level keep your prices
+  const steep = allItems(M.buildMarket(idx, settings({ prices: 'steep', priceOverrides: { 1302001: 77_777 } }), 1));
+  assert.equal(steep.find((i) => i.id === 1302001).price, 77_777);
+});
+
+test('item rules: a theme emptied by exclusions is dropped, others shrink their sizes', () => {
+  const potions = [2000000, 2000002, 2000004, 2000005];
+  const mk = M.buildMarket(idx, settings({ exclude: potions }), 1);
+  assert.ok(!mk.themes.some((t) => t.key === 'potions'));
+  const mk2 = M.buildMarket(idx, settings({ exclude: potions.slice(1) }), 1);
+  const pots = mk2.themes.find((t) => t.key === 'potions');
+  assert.equal(pots.items.length, 1);
+  assert.ok(pots.min === 1 && pots.max === 1);
+});
+
+test('item rules change the stock key, so open shops are replaced', () => {
+  const base = M.buildMarket(idx, settings(), 1).stockKey;
+  assert.notEqual(M.buildMarket(idx, settings({ exclude: [2040804] }), 1).stockKey, base);
+  assert.notEqual(M.buildMarket(idx, settings({ priceOverrides: { 2000002: 99 } }), 1).stockKey, base);
+  assert.equal(M.buildMarket(idx, settings({ exclude: [2040804, 2000000] }), 1).stockKey,
+    M.buildMarket(idx, settings({ exclude: [2000000, 2040804] }), 1).stockKey, 'order does not matter');
+});
+
+test('catalog: usual price each (per set for stars), whatever your rules say', () => {
+  const cat = M.catalog(idx, settings({ exclude: [2000002], priceOverrides: { 2000004: 5 } }));
+  const white = allItems(M.buildMarket(idx, settings(), 1)).find((i) => i.id === 2000002);
+  assert.equal(cat.get(2000002).price, Math.round(white.price / white.stack));
+  assert.equal(cat.get(2000002).unit, 'each');
+  assert.ok(cat.get(2000004).price > 5);
+  assert.match(cat.get(2070006).unit, /^per set of 800$/);
+  assert.ok(!cat.has(2000099), 'quest potion is not in the catalog');
+});
+
+test('item rules are sanitized', () => {
+  const s = M.sanitizeMarket({ exclude: ['2040804', 2040804, -1, 'x', 99999999], priceOverrides: { 2000002: '99.6', 2000004: 0, abc: 5, 2070006: 9e12 } }, M.marketDefaults());
+  assert.deepEqual(s.exclude, [2040804]);
+  assert.deepEqual(s.priceOverrides, { 2000002: 100, 2070006: 2_000_000_000 });
+});

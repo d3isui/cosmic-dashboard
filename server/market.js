@@ -21,6 +21,8 @@ const marketDefaults = () => ({
   prices: 'fair',
   stock: { equipment: true, scrolls: true, potions: true, etc: true },
   chat: DEFAULT_MARKET_CHAT,
+  exclude: [],          // item ids bots never sell
+  priceOverrides: {},   // item id -> price each (per set for throwing stars and bullets)
 });
 
 // ---------------------------------------------------------------- what may be sold
@@ -175,7 +177,7 @@ function potionThemes(idx, level) {
       return { id: i.id, price: scale('arrow', i, Math.max(1, i.price) * 2 * stack, level), stack, bmin: 1, bmax: Math.max(1, Math.min(3, Math.floor(2000 / stack))) };
     }),
     ...stars.map((i) => ({
-      id: i.id, stack: i.slotMax || 500, bmin: 1, bmax: 1,
+      id: i.id, stack: i.slotMax || 500, bmin: 1, bmax: 1, set: true,
       price: scale('star', i, i.price * (i.price >= 5000 ? 120 : 3), level),
     })),
   ];
@@ -232,15 +234,74 @@ function mixedTheme(themes) {
   }];
 }
 
-/** The market part of the bot plan sent to the game server. */
-function buildMarket(idx, m, builtAt = 0) {
+/** Shop themes from the game data at a price level, before your item rules. */
+function baseThemes(idx, m) {
   const level = PRICE_LEVELS[m.prices] ? m.prices : 'fair';
   const stock = m.stock || {};
-  let themes = [];
+  const themes = [];
   if (stock.equipment) themes.push(...equipThemes(idx, level));
   if (stock.scrolls) themes.push(...scrollThemes(idx, level));
   if (stock.potions) themes.push(...potionThemes(idx, level));
   if (stock.etc) themes.push(...etcThemes(idx, level));
+  return themes;
+}
+
+/** How many of an item one price covers: 1, or the whole set for throwing stars and bullets. */
+const perPrice = (line) => (line.set || !line.stack ? 1 : line.stack);
+
+/** Applies exclusions and fixed prices; themes left with nothing are dropped. */
+function applyRules(themes, m) {
+  const excluded = new Set((m.exclude || []).map(Number));
+  const fixed = m.priceOverrides || {};
+  const out = [];
+  for (const t of themes) {
+    const items = [];
+    for (const line of t.items) {
+      if (excluded.has(line.id)) continue;
+      const each = fixed[line.id];
+      items.push(each > 0 ? { ...line, price: Math.min(2_000_000_000, Math.round(each * perPrice(line))), fixed: true } : line);
+    }
+    if (!items.length) continue;
+    out.push({ ...t, items, min: Math.min(t.min, items.length), max: Math.min(t.max, items.length) });
+  }
+  return out;
+}
+
+const rulesKey = (m) => {
+  const ex = [...(m.exclude || [])].map(Number).sort((a, b) => a - b).join(',');
+  const pr = Object.entries(m.priceOverrides || {}).map(([k, v]) => `${k}=${v}`).sort().join(',');
+  let h = 0;
+  for (const ch of `${ex}|${pr}`) h = (h * 31 + ch.charCodeAt(0)) | 0;
+  return (h >>> 0).toString(36);
+};
+
+/**
+ * Everything the shops could sell at the current price level and stock choices, ignoring your item
+ * rules: id -> { price each (or per set), unit, themes }. For the item rules panel.
+ */
+function catalog(idx, m) {
+  const out = new Map();
+  for (const t of baseThemes(idx, m)) {
+    for (const line of t.items) {
+      const per = perPrice(line);
+      const cur = out.get(line.id);
+      if (cur) { cur.themes.push(t.key); continue; }
+      out.set(line.id, {
+        id: line.id,
+        price: Math.max(1, Math.round(line.price / per)),
+        unit: line.set ? `per set of ${line.stack}` : 'each',
+        themes: [t.key],
+      });
+    }
+  }
+  return out;
+}
+
+/** The market part of the bot plan sent to the game server. */
+function buildMarket(idx, m, builtAt = 0) {
+  const level = PRICE_LEVELS[m.prices] ? m.prices : 'fair';
+  const stock = m.stock || {};
+  let themes = applyRules(baseThemes(idx, m), m);
   themes = [...themes, ...mixedTheme(themes)];
   const from = Math.max(1, Math.min(22, m.roomFrom | 0));
   const to = Math.max(from, Math.min(22, m.roomTo | 0));
@@ -255,7 +316,7 @@ function buildMarket(idx, m, builtAt = 0) {
     chat: m.chat,
     merchantItems: ids(503),
     shopItems: ids(514),
-    stockKey: `${level}|${STOCK_KINDS.filter((k) => stock[k]).join(',')}|${builtAt}`,
+    stockKey: `${level}|${STOCK_KINDS.filter((k) => stock[k]).join(',')}|${builtAt}|${rulesKey(m)}`,
     themes,
   };
 }
@@ -272,10 +333,22 @@ function sanitizeMarket(b, cur) {
   if (b.prices !== undefined && PRICE_LEVELS[b.prices]) out.prices = b.prices;
   if (b.stock) out.stock = Object.fromEntries(STOCK_KINDS.map((k) => [k, b.stock[k] !== undefined ? !!b.stock[k] : !!cur.stock?.[k]]));
   if (Array.isArray(b.chat)) out.chat = b.chat.map((x) => String(x).trim().slice(0, 70)).filter(Boolean).slice(0, 200);
+  if (Array.isArray(b.exclude)) {
+    out.exclude = [...new Set(b.exclude.map((x) => Math.trunc(+x)).filter((x) => x > 0 && x < 10_000_000))].slice(0, 5000);
+  }
+  if (b.priceOverrides && typeof b.priceOverrides === 'object') {
+    const po = {};
+    for (const [k, v] of Object.entries(b.priceOverrides).slice(0, 5000)) {
+      const id = Math.trunc(+k);
+      const price = Math.round(+v);
+      if (id > 0 && id < 10_000_000 && price >= 1) po[id] = Math.min(2_000_000_000, price);
+    }
+    out.priceOverrides = po;
+  }
   return out;
 }
 
 module.exports = {
-  PRICE_LEVELS, STOCK_KINDS, DEFAULT_MARKET_CHAT, marketDefaults, buildMarket, sanitizeMarket,
+  PRICE_LEVELS, STOCK_KINDS, DEFAULT_MARKET_CHAT, marketDefaults, buildMarket, sanitizeMarket, catalog,
   equipValue, scrollValue, sellableEquip, sellableItem,
 };

@@ -55,7 +55,7 @@ public class MarketTest {
                  "shopsPerRoom":40,"merchantShare":3,"merchantItems":[5030000,2000000],"shopItems":[],
                  "stockKey":"fair|all|1","chat":["hi"],
                  "themes":[{"key":"ammo","weight":5,"titles":["stars & arrows","a very long shop title that goes on"],"min":0,"max":99,
-                   "items":[{"id":2060000,"price":2000,"stack":1000,"bmin":1,"bmax":9},{"id":1302000,"price":50000,"stack":9,"bmax":4},
+                   "items":[{"id":2060000,"price":2000,"stack":1000,"bmin":1,"bmax":9,"fixed":true},{"id":1302000,"price":50000,"stack":9,"bmax":4},
                             {"id":2000000,"price":0}]},
                   {"key":"empty","titles":["x"],"items":[]}]}}""");
         BotConfig.Market mk = cfg.market;
@@ -70,8 +70,10 @@ public class MarketTest {
         check(t.items().size() == 2, "item with no price dropped");
         BotConfig.Stock arrows = t.items().get(0);
         check(arrows.stack() == 1000 && arrows.bundlesMax() == 2, "arrows capped at 2000 per listing, got " + arrows.bundlesMax());
+        check(arrows.fixed() && arrows.price() == 2000, "a price you set is kept exactly");
         BotConfig.Stock sword = t.items().get(1);
         check(sword.equip() && sword.stack() == 1 && sword.bundlesMax() == 1, "equipment sells one at a time");
+        check(!sword.fixed(), "usual prices are not fixed");
         check(mk.shopsFor(1, 1.0) == 16 && mk.shopsFor(2, 0.3) == 5 && mk.shopsFor(3, 0) == 0 && mk.shopsFor(1, 2.0) == 16, "shops per channel");
 
         fails += failures;

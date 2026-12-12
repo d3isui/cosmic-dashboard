@@ -1575,10 +1575,10 @@ index 000000000..f7ad33ea7
 +}
 diff --git a/src/main/java/net/server/bots/BotConfig.java b/src/main/java/net/server/bots/BotConfig.java
 new file mode 100644
-index 000000000..82400f448
+index 000000000..8de882161
 --- /dev/null
 +++ b/src/main/java/net/server/bots/BotConfig.java
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,225 @@
 +package net.server.bots;
 +
 +import java.util.ArrayList;
@@ -1599,9 +1599,10 @@ index 000000000..82400f448
 +
 +    /**
 +     * One line of a shop's stock: {@code price} is per bundle of {@code stack} (per item for equipment),
-+     * already set by the dashboard's price level; the server adds a little variation.
++     * already set by the dashboard's price level; the server adds a little variation unless the price
++     * is {@code fixed} (one you set yourself), which is charged exactly.
 +     */
-+    public record Stock(int id, int price, int stack, int bundlesMin, int bundlesMax, boolean equip) {}
++    public record Stock(int id, int price, int stack, int bundlesMin, int bundlesMax, boolean equip, boolean fixed) {}
 +
 +    /** A kind of shop (say, "Warrior gear lv 31-40" or "scrolls"): its sign texts and what it may stock. */
 +    public record Theme(String key, int weight, List<String> titles, List<Stock> items, int minItems, int maxItems) {}
@@ -1741,7 +1742,7 @@ index 000000000..82400f448
 +                // a listing holds at most 2000 of something, like a player's
 +                bMax = Math.max(1, Math.min(bMax, 2000 / stack));
 +                bMin = Math.min(bMin, bMax);
-+                items.add(new Stock(id, price, stack, bMin, bMax, equip));
++                items.add(new Stock(id, price, stack, bMin, bMax, equip, Json.bool(it.get("fixed"), false)));
 +            }
 +            List<String> titles = new ArrayList<>();
 +            for (String title : Json.strings(t.get("titles"))) {
@@ -2495,7 +2496,7 @@ index 000000000..4a7bb75d1
 +}
 diff --git a/src/main/java/net/server/bots/BotMarket.java b/src/main/java/net/server/bots/BotMarket.java
 new file mode 100644
-index 000000000..f81eca096
+index 000000000..8017a256f
 --- /dev/null
 +++ b/src/main/java/net/server/bots/BotMarket.java
 @@ -0,0 +1,417 @@
@@ -2899,7 +2900,7 @@ index 000000000..f81eca096
 +                item = new Item(s.id(), (short) 0, (short) s.stack());
 +            }
 +            int bundles = s.bundlesMin() + r.nextInt(s.bundlesMax() - s.bundlesMin() + 1);
-+            long price = MarketRules.nice(Math.round(s.price() * quality * (0.9 + r.nextDouble() * 0.25)));
++            long price = s.fixed() ? s.price() : MarketRules.nice(Math.round(s.price() * quality * (0.9 + r.nextDouble() * 0.25)));
 +            out.add(new PlayerShopItem(item, (short) bundles, (int) Math.max(1, Math.min(2_000_000_000L, price))));
 +        }
 +        return out;
