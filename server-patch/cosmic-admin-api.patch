@@ -724,10 +724,10 @@ index 000000000..e24acd7f0
 +}
 diff --git a/src/main/java/net/server/bots/Bot.java b/src/main/java/net/server/bots/Bot.java
 new file mode 100644
-index 000000000..63819934a
+index 000000000..7bb369068
 --- /dev/null
 +++ b/src/main/java/net/server/bots/Bot.java
-@@ -0,0 +1,820 @@
+@@ -0,0 +1,828 @@
 +package net.server.bots;
 +
 +import client.Character;
@@ -1064,7 +1064,7 @@ index 000000000..63819934a
 +        Monster best = null;
 +        double bestD = Double.MAX_VALUE;
 +        for (Monster mob : map.getAllMonsters()) {
-+            if (!mob.isAlive() || mob.isBoss() || mob.getStats().isFriendly()) {
++            if (!mob.isAlive() || mob.isBoss() || mob.getStats().isFriendly() || tooStrong(mob)) {
 +                continue;
 +            }
 +            if (mob == unreachable && now < unreachableUntil) {
@@ -1081,6 +1081,14 @@ index 000000000..63819934a
 +            }
 +        }
 +        return best;
++    }
++
++    /**
++     * Monsters well above the bot's level are left alone, as a player would. (Some maps mix levels
++     * widely, like the Kerning subway's 17 to 53, so a low bot there would otherwise take on a Wraith.)
++     */
++    private boolean tooStrong(Monster mob) {
++        return mob.getStats().getLevel() >= chr.getLevel() + 25;
 +    }
 +
 +    /** How close the bot wants to be for its next attack. */
@@ -1104,7 +1112,7 @@ index 000000000..63819934a
 +            double range = sk.range();
 +            List<Monster> more = new java.util.ArrayList<>();
 +            for (Monster m : map.getAllMonsters()) {
-+                if (m == mob || !m.isAlive() || m.isBoss() || m.getStats().isFriendly()) {
++                if (m == mob || !m.isAlive() || m.isBoss() || m.getStats().isFriendly() || tooStrong(m)) {
 +                    continue;
 +                }
 +                Point p = m.getPosition();
@@ -1274,7 +1282,7 @@ index 000000000..63819934a
 +    private java.util.function.Predicate<Platforms.Chain> platformsWithMonsters() {
 +        java.util.Set<Platforms.Chain> withMobs = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
 +        for (Monster mob : map.getAllMonsters()) {
-+            if (mob.isAlive() && !mob.isBoss() && !mob.getStats().isFriendly()) {
++            if (mob.isAlive() && !mob.isBoss() && !mob.getStats().isFriendly() && !tooStrong(mob)) {
 +                Point p = mob.getPosition();
 +                Platforms.Chain c = platforms.chainAt(p.x, p.y, 45);
 +                if (c != null && c != chain && c.length() >= 60) {
@@ -4202,9 +4210,18 @@ index 79bf2db71..0e69281a6 100644
          if (p1.y != p2.y) {
              throw new IllegalArgumentException();
 diff --git a/src/main/java/server/maps/MapleMap.java b/src/main/java/server/maps/MapleMap.java
-index 9ab159af1..780d6fab1 100644
+index 9ab159af1..881570957 100644
 --- a/src/main/java/server/maps/MapleMap.java
 +++ b/src/main/java/server/maps/MapleMap.java
+@@ -1362,7 +1362,7 @@ public class MapleMap {
+         }
+ 
+         try {
+-            if (monster.getStats().getLevel() >= chr.getLevel() + 30 && !chr.isGM()) {
++            if (monster.getStats().getLevel() >= chr.getLevel() + 30 && !chr.isGM() && chr.isLoggedinWorld()) { // bots aren't logged in
+                 AutobanFactory.GENERAL.alert(chr, " for killing a " + monster.getName() + " which is over 30 levels higher.");
+             }
+ 
 @@ -2597,6 +2597,47 @@ public class MapleMap {
      }
      */
