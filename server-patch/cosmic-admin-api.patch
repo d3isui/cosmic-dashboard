@@ -724,10 +724,10 @@ index 000000000..e24acd7f0
 +}
 diff --git a/src/main/java/net/server/bots/Bot.java b/src/main/java/net/server/bots/Bot.java
 new file mode 100644
-index 000000000..7bb369068
+index 000000000..64afc6f4a
 --- /dev/null
 +++ b/src/main/java/net/server/bots/Bot.java
-@@ -0,0 +1,828 @@
+@@ -0,0 +1,831 @@
 +package net.server.bots;
 +
 +import client.Character;
@@ -1145,8 +1145,11 @@ index 000000000..7bb369068
 +            totals.put(m, dmg.stream().mapToInt(Integer::intValue).sum());
 +        }
 +
-+        int[] actions = sk != null && sk.actions().length > 0 ? sk.actions() : style.actions();
-+        int action = actions[r.nextInt(actions.length)];
++        String[] names = sk != null && sk.actions().length > 0 ? sk.actions() : style.actions();
++        int action = V83Actions.id(names[r.nextInt(names.length)], style.weaponType());
++        if (action < 0) {
++            action = V83Actions.id(style.actions()[0], style.weaponType()); // never send an action the client doesn't know
++        }
 +        int dirByte = action & 0xFF;
 +        int stanceByte = (left ? 0x80 : 0) | ((action >> 8) & 0x7F);
 +        int countAndLines = (hit.size() << 4) | lines;
@@ -1814,10 +1817,10 @@ index 000000000..8de882161
 +}
 diff --git a/src/main/java/net/server/bots/BotFactory.java b/src/main/java/net/server/bots/BotFactory.java
 new file mode 100644
-index 000000000..10d5b4a4f
+index 000000000..a099074ad
 --- /dev/null
 +++ b/src/main/java/net/server/bots/BotFactory.java
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,297 @@
 +package net.server.bots;
 +
 +import client.Character;
@@ -1843,21 +1846,18 @@ index 000000000..10d5b4a4f
 +
 +    // ---------------------------------------------------------------- attack styles, from the weapon's own animations
 +    /** actions: indices into the v83 character action table (Character.wz body order). */
-+    public record AttackStyle(int[] actions, boolean ranged, int projectile, int speed) {}
++    /** A weapon's plain attack: action names (see {@link V83Actions}), whether it shoots, with what, how fast. */
++    public record AttackStyle(int weaponType, String[] actions, boolean ranged, int projectile, int speed) {}
 +
 +    public static AttackStyle styleFor(int weaponType) {
++        String[] a = V83Actions.basicActions(weaponType);
 +        return switch (weaponType) {
-+            case 130, 131, 132, 133 -> new AttackStyle(new int[]{5, 6, 7, 16}, false, 0, 4);  // swingO1-3, stabO1
-+            case 140, 141, 142 -> new AttackStyle(new int[]{9, 10, 11}, false, 0, 6);         // swingT1-3
-+            case 143 -> new AttackStyle(new int[]{10, 13, 14, 19, 20}, false, 0, 6);          // swingT2, swingP1-2, stabT1-2
-+            case 144 -> new AttackStyle(new int[]{10, 13, 14, 19}, false, 0, 6);
-+            case 137, 138 -> new AttackStyle(new int[]{5, 6, 7, 16}, false, 0, 4);            // wand/staff basic swing
-+            case 145 -> new AttackStyle(new int[]{22}, true, 2060000, 6);                     // bow: shoot1, arrows
-+            case 146 -> new AttackStyle(new int[]{23}, true, 2061000, 6);                     // crossbow: shoot2, bolts
-+            case 147 -> new AttackStyle(new int[]{5, 6, 7}, true, 2070000, 4);                // claw: throwing stars
-+            case 148 -> new AttackStyle(new int[]{5, 6, 7}, false, 0, 4);                     // knuckle
-+            case 149 -> new AttackStyle(new int[]{22}, true, 2330000, 4);                     // gun: shoot1, bullets
-+            default -> new AttackStyle(new int[]{5, 6, 7}, false, 0, 5);
++            case 140, 141, 142, 143, 144 -> new AttackStyle(weaponType, a, false, 0, 6);
++            case 145 -> new AttackStyle(weaponType, a, true, 2060000, 6);  // bow, arrows
++            case 146 -> new AttackStyle(weaponType, a, true, 2061000, 6);  // crossbow, bolts
++            case 147 -> new AttackStyle(weaponType, a, true, 2070000, 4);  // claw, throwing stars
++            case 149 -> new AttackStyle(weaponType, a, true, 2330000, 4);  // gun, bullets
++            default -> new AttackStyle(weaponType, a, false, 0, 4);
 +        };
 +    }
 +
@@ -2958,10 +2958,10 @@ index 000000000..037b060ef
 +}
 diff --git a/src/main/java/net/server/bots/BotSkills.java b/src/main/java/net/server/bots/BotSkills.java
 new file mode 100644
-index 000000000..335208514
+index 000000000..b1fb5147f
 --- /dev/null
 +++ b/src/main/java/net/server/bots/BotSkills.java
-@@ -0,0 +1,228 @@
+@@ -0,0 +1,231 @@
 +package net.server.bots;
 +
 +import java.util.ArrayList;
@@ -2976,7 +2976,12 @@ index 000000000..335208514
 + * Left out on purpose: charge/keydown skills (Hurricane, Rapid Fire, Corkscrew, Grenade, Piercing
 + * Arrow, Explosion), "special" area skills (Arrow Rain, Arrow Eruption, Inferno, Assassinate), skills
 + * that move the character (Assaulter), combo/charge finishers, and summons. Those use different
-+ * packets or need state a bot doesn't have.
++ * packets or need state a bot doesn't have. Power Knock-Back is out too: a bow skill sent as a melee
++ * attack, whose bow motion crashes watching clients; and Shockwave, whose v83 action number isn't sure.
++ * <p>
++ * Actions are names; {@link V83Actions} turns them into the numbers the client expects. A skill with
++ * no action of its own uses the weapon's plain attack (none of these skills has per-weapon afterimage
++ * lists, which a client would otherwise check the action against), and magicians cast with wand1/wand2.
 + */
 +final class BotSkills {
 +    enum Kind { MELEE, RANGED, MAGIC }
@@ -2986,7 +2991,7 @@ index 000000000..335208514
 +     * @param range   reach in pixels in front of the character
 +     * @param weight  how often it is picked relative to the job's other skills
 +     */
-+    record Skill(int id, int maxLevel, int[] actions, Kind kind, int mobs, int lines, int range, int[] weapons, int weight,
++    record Skill(int id, int maxLevel, String[] actions, Kind kind, int mobs, int lines, int range, int[] weapons, int weight,
 +                 boolean ultimate) {
 +        int tier() {
 +            int job = id / 10000;
@@ -3017,7 +3022,7 @@ index 000000000..335208514
 +        }
 +    }
 +
-+    private static final int[] NONE = {};
++    private static final String[] NONE = {};
 +    private static final int[] ANY = {};
 +    private static final int[] WARRIOR_1H_2H_SWORD_AXE = {130, 131, 140, 141};
 +    private static final int[] PAGE = {130, 132, 140, 142};
@@ -3031,11 +3036,11 @@ index 000000000..335208514
 +    private static final int[] KNUCKLE = {148};
 +    private static final int[] GUN = {149};
 +
-+    private static Skill s(int id, int maxLevel, int[] actions, Kind kind, int mobs, int lines, int range, int[] weapons, int weight) {
++    private static Skill s(int id, int maxLevel, String[] actions, Kind kind, int mobs, int lines, int range, int[] weapons, int weight) {
 +        return new Skill(id, maxLevel, actions, kind, mobs, lines, range, weapons, weight, false);
 +    }
 +
-+    private static Skill ult(int id, int[] actions, int range) {
++    private static Skill ult(int id, String[] actions, int range) {
 +        return new Skill(id, 30, actions, Kind.MAGIC, 15, 1, range, ANY, 1, true);
 +    }
 +
@@ -3043,62 +3048,60 @@ index 000000000..335208514
 +            // warriors
 +            s(1001004, 20, NONE, Kind.MELEE, 1, 1, 80, ANY, 6),                       // Power Strike
 +            s(1001005, 20, NONE, Kind.MELEE, 6, 1, 130, ANY, 4),                      // Slash Blast
-+            s(1121008, 30, new int[]{62, 63}, Kind.MELEE, 3, 2, 120, WARRIOR_1H_2H_SWORD_AXE, 8), // Brandish
-+            s(1221009, 30, new int[]{66}, Kind.MELEE, 1, 1, 90, PAGE, 6),            // Blast
++            s(1121008, 30, new String[]{"brandish1", "brandish2"}, Kind.MELEE, 3, 2, 120, WARRIOR_1H_2H_SWORD_AXE, 8), // Brandish
++            s(1221009, 30, new String[]{"blast"}, Kind.MELEE, 1, 1, 90, PAGE, 6),            // Blast
 +            s(1311001, 30, NONE, Kind.MELEE, 3, 3, 100, SPEAR, 6),                   // Spear Crusher
 +            s(1311002, 30, NONE, Kind.MELEE, 3, 3, 100, POLEARM, 6),                 // Pole Arm Crusher
-+            s(1311003, 30, new int[]{13, 14}, Kind.MELEE, 6, 1, 160, SPEAR, 5),      // Spear Fury
-+            s(1311004, 30, new int[]{13, 14}, Kind.MELEE, 6, 1, 160, POLEARM, 5),    // Pole Arm Fury
-+            s(1311006, 30, new int[]{36}, Kind.MELEE, 15, 1, 250, ANY, 1),           // Dragon Roar
++            s(1311003, 30, new String[]{"swingP1", "swingP2"}, Kind.MELEE, 6, 1, 160, SPEAR, 5),      // Spear Fury
++            s(1311004, 30, new String[]{"swingP1", "swingP2"}, Kind.MELEE, 6, 1, 160, POLEARM, 5),    // Pole Arm Fury
++            s(1311006, 30, new String[]{"alert3"}, Kind.MELEE, 15, 1, 250, ANY, 1),           // Dragon Roar
 +            // magicians
-+            s(2001004, 20, NONE, Kind.MAGIC, 1, 1, 220, ANY, 5),                      // Energy Bolt
-+            s(2001005, 20, NONE, Kind.MAGIC, 1, 2, 200, ANY, 6),                      // Magic Claw
-+            s(2101004, 30, new int[]{22}, Kind.MAGIC, 1, 1, 260, ANY, 6),            // Fire Arrow
-+            s(2101005, 30, new int[]{7}, Kind.MAGIC, 1, 1, 240, ANY, 3),             // Poison Breath
-+            s(2111006, 30, new int[]{43}, Kind.MAGIC, 1, 1, 260, ANY, 6),            // Element Composition (F/P)
-+            s(2121006, 30, new int[]{40}, Kind.MAGIC, 1, 1, 260, ANY, 4),            // Paralyze
-+            ult(2121007, new int[]{59}, 450),                                         // Meteor Shower
-+            s(2201004, 30, NONE, Kind.MAGIC, 1, 1, 220, ANY, 5),                      // Cold Beam
-+            s(2201005, 30, NONE, Kind.MAGIC, 6, 1, 220, ANY, 5),                      // Thunder Bolt
-+            s(2211002, 30, new int[]{45}, Kind.MAGIC, 6, 1, 240, ANY, 6),            // Ice Strike
-+            s(2211003, 30, new int[]{44}, Kind.MAGIC, 1, 1, 260, ANY, 4),            // Thunder Spear
-+            s(2211006, 30, new int[]{43}, Kind.MAGIC, 1, 1, 260, ANY, 5),            // Element Composition (I/L)
-+            s(2221006, 30, new int[]{65}, Kind.MAGIC, 6, 1, 300, ANY, 8),            // Chain Lightning
-+            ult(2221007, new int[]{60}, 450),                                         // Blizzard
-+            s(2301005, 30, new int[]{22}, Kind.MAGIC, 1, 1, 260, ANY, 6),            // Holy Arrow
-+            s(2311004, 30, new int[]{45}, Kind.MAGIC, 6, 1, 220, ANY, 7),            // Shining Ray
-+            s(2321007, 30, new int[]{22}, Kind.MAGIC, 1, 1, 300, ANY, 8),            // Angel Ray
-+            ult(2321008, new int[]{61}, 450),                                         // Genesis
++            s(2001004, 20, new String[]{"wand1", "wand2"}, Kind.MAGIC, 1, 1, 220, ANY, 5),                      // Energy Bolt
++            s(2001005, 20, new String[]{"wand1", "wand2"}, Kind.MAGIC, 1, 2, 200, ANY, 6),                      // Magic Claw
++            s(2101004, 30, new String[]{"shoot1"}, Kind.MAGIC, 1, 1, 260, ANY, 6),            // Fire Arrow
++            s(2101005, 30, new String[]{"swingO3"}, Kind.MAGIC, 1, 1, 240, ANY, 3),             // Poison Breath
++            s(2111006, 30, new String[]{"shoot6"}, Kind.MAGIC, 1, 1, 260, ANY, 6),            // Element Composition (F/P)
++            s(2121006, 30, new String[]{"paralyze"}, Kind.MAGIC, 1, 1, 260, ANY, 4),            // Paralyze
++            ult(2121007, new String[]{"meteor"}, 450),                                         // Meteor Shower
++            s(2201004, 30, new String[]{"wand1", "wand2"}, Kind.MAGIC, 1, 1, 220, ANY, 5),                      // Cold Beam
++            s(2201005, 30, new String[]{"wand1", "wand2"}, Kind.MAGIC, 6, 1, 220, ANY, 5),                      // Thunder Bolt
++            s(2211002, 30, new String[]{"magic2"}, Kind.MAGIC, 6, 1, 240, ANY, 6),            // Ice Strike
++            s(2211003, 30, new String[]{"magic1"}, Kind.MAGIC, 1, 1, 260, ANY, 4),            // Thunder Spear
++            s(2211006, 30, new String[]{"shoot6"}, Kind.MAGIC, 1, 1, 260, ANY, 5),            // Element Composition (I/L)
++            s(2221006, 30, new String[]{"chainlightning"}, Kind.MAGIC, 6, 1, 300, ANY, 8),            // Chain Lightning
++            ult(2221007, new String[]{"blizzard"}, 450),                                         // Blizzard
++            s(2301005, 30, new String[]{"shoot1"}, Kind.MAGIC, 1, 1, 260, ANY, 6),            // Holy Arrow
++            s(2311004, 30, new String[]{"magic2"}, Kind.MAGIC, 6, 1, 220, ANY, 7),            // Shining Ray
++            s(2321007, 30, new String[]{"shoot1"}, Kind.MAGIC, 1, 1, 300, ANY, 8),            // Angel Ray
++            ult(2321008, new String[]{"genesis"}, 450),                                         // Genesis
 +            // bowmen
 +            s(3001004, 20, NONE, Kind.RANGED, 1, 1, 320, BOWS, 4),                    // Arrow Blow
 +            s(3001005, 20, NONE, Kind.RANGED, 1, 2, 320, BOWS, 6),                    // Double Shot
 +            s(3101005, 30, NONE, Kind.RANGED, 6, 1, 320, BOW, 5),                     // Arrow Bomb
-+            s(3101003, 20, NONE, Kind.MELEE, 6, 1, 90, BOW, 1),                       // Power Knock-Back
 +            s(3111006, 30, NONE, Kind.RANGED, 1, 4, 320, BOW, 8),                     // Strafe
 +            s(3201005, 30, NONE, Kind.RANGED, 6, 1, 360, XBOW, 6),                    // Iron Arrow
 +            s(3211006, 30, NONE, Kind.RANGED, 1, 4, 320, XBOW, 8),                    // Strafe (crossbow)
 +            s(3221007, 30, NONE, Kind.RANGED, 1, 1, 360, XBOW, 3),                    // Snipe
 +            // thieves
-+            s(4001334, 20, new int[]{16, 17}, Kind.MELEE, 1, 2, 80, DAGGER, 6),      // Double Stab
++            s(4001334, 20, new String[]{"stabO1", "stabO2"}, Kind.MELEE, 1, 2, 80, DAGGER, 6),      // Double Stab
 +            s(4001344, 20, NONE, Kind.RANGED, 1, 2, 300, CLAW, 6),                    // Lucky Seven
-+            s(4111005, 30, new int[]{51}, Kind.RANGED, 6, 1, 330, CLAW, 7),          // Avenger
++            s(4111005, 30, new String[]{"avenger"}, Kind.RANGED, 6, 1, 330, CLAW, 7),          // Avenger
 +            s(4121007, 30, NONE, Kind.RANGED, 1, 3, 320, CLAW, 8),                    // Triple Throw
-+            s(4201005, 30, new int[]{34}, Kind.MELEE, 1, 6, 80, DAGGER, 7),          // Savage Blow
-+            s(4221007, 30, new int[]{38}, Kind.MELEE, 4, 2, 120, DAGGER, 8),         // Boomerang Step
++            s(4201005, 30, new String[]{"savage"}, Kind.MELEE, 1, 6, 80, DAGGER, 7),          // Savage Blow
++            s(4221007, 30, new String[]{"alert5"}, Kind.MELEE, 4, 2, 120, DAGGER, 8),         // Boomerang Step
 +            // pirates
-+            s(5001001, 20, new int[]{71}, Kind.MELEE, 1, 1, 80, KNUCKLE, 5),         // Flash Fist
-+            s(5001002, 20, new int[]{73}, Kind.MELEE, 6, 1, 100, ANY, 3),            // Somersault Kick
-+            s(5001003, 20, new int[]{74}, Kind.RANGED, 1, 2, 300, GUN, 6),           // Double Shot (gun)
-+            s(5101002, 20, new int[]{81}, Kind.MELEE, 3, 1, 100, KNUCKLE, 4),        // Backspin Blow
-+            s(5101003, 20, new int[]{77}, Kind.MELEE, 1, 2, 80, KNUCKLE, 5),         // Double Uppercut
-+            s(5111002, 30, new int[]{78}, Kind.MELEE, 4, 1, 140, KNUCKLE, 6),        // Energy Blast
-+            s(5111006, 30, new int[]{114}, Kind.MELEE, 6, 1, 150, KNUCKLE, 5),       // Shockwave
-+            s(5121001, 30, new int[]{83}, Kind.MELEE, 6, 1, 200, KNUCKLE, 6),        // Dragon Strike
-+            s(5121007, 30, new int[]{91}, Kind.MELEE, 1, 6, 90, KNUCKLE, 6),         // Barrage
++            s(5001001, 20, new String[]{"straight"}, Kind.MELEE, 1, 1, 80, KNUCKLE, 5),         // Flash Fist
++            s(5001002, 20, new String[]{"somersault"}, Kind.MELEE, 6, 1, 100, ANY, 3),            // Somersault Kick
++            s(5001003, 20, new String[]{"doublefire"}, Kind.RANGED, 1, 2, 300, GUN, 6),           // Double Shot (gun)
++            s(5101002, 20, new String[]{"backspin"}, Kind.MELEE, 3, 1, 100, KNUCKLE, 4),        // Backspin Blow
++            s(5101003, 20, new String[]{"doubleupper"}, Kind.MELEE, 1, 2, 80, KNUCKLE, 5),         // Double Uppercut
++            s(5111002, 30, new String[]{"eburster"}, Kind.MELEE, 4, 1, 140, KNUCKLE, 6),        // Energy Blast
++            s(5121001, 30, new String[]{"dragonstrike"}, Kind.MELEE, 6, 1, 200, KNUCKLE, 6),        // Dragon Strike
++            s(5121007, 30, new String[]{"fist"}, Kind.MELEE, 1, 6, 90, KNUCKLE, 6),         // Barrage
 +            s(5201001, 20, NONE, Kind.RANGED, 3, 1, 300, GUN, 5),                     // Invisible Shot
-+            s(5201004, 20, new int[]{76}, Kind.RANGED, 3, 1, 280, GUN, 3),           // Blank Shot
-+            s(5211004, 30, new int[]{92}, Kind.RANGED, 6, 1, 260, GUN, 6),           // Flamethrower
-+            s(5211005, 30, new int[]{93}, Kind.RANGED, 6, 1, 260, GUN, 6)            // Ice Splitter
++            s(5201004, 20, new String[]{"fake"}, Kind.RANGED, 3, 1, 280, GUN, 3),           // Blank Shot
++            s(5211004, 30, new String[]{"fireburner"}, Kind.RANGED, 6, 1, 260, GUN, 6),           // Flamethrower
++            s(5211005, 30, new String[]{"coolingeffect"}, Kind.RANGED, 6, 1, 260, GUN, 6)            // Ice Splitter
 +    );
 +
 +    private BotSkills() {
@@ -4146,6 +4149,81 @@ index 000000000..1b4e49f4d
 +            }
 +        }
 +        return new Platforms(chains, List.copyOf(all));
++    }
++}
+diff --git a/src/main/java/net/server/bots/V83Actions.java b/src/main/java/net/server/bots/V83Actions.java
+new file mode 100644
+index 000000000..606aebd3b
+--- /dev/null
++++ b/src/main/java/net/server/bots/V83Actions.java
+@@ -0,0 +1,69 @@
++package net.server.bots;
++
++import java.util.Map;
++
++/**
++ * The v83 client's character action numbers, as sent in attack packets (the "direction" byte, with the
++ * facing-left bit in the next byte). These are not the order of Character.wz/00002000.img: the client
++ * has its own list, which includes actions with no body frames (wand1, wand2, ...) and so drifts from
++ * the WZ order after stabTF.
++ * <p>
++ * Numbers from the v83 table measured by the BotStory project (github.com/Incluwin/BotStory), checked
++ * against a real v83 capture in Cosmic's own source (Paladin's Blast arrives as 0x47 = 71). Only the
++ * actions bots use are listed; an action not listed is never sent.
++ */
++public final class V83Actions {
++    private static final Map<String, Integer> IDS = Map.ofEntries(
++            // basic weapon swings, stabs and shots
++            Map.entry("swingO1", 5), Map.entry("swingO2", 6), Map.entry("swingO3", 7), Map.entry("swingOF", 8),
++            Map.entry("swingT1", 9), Map.entry("swingT2", 10), Map.entry("swingT3", 11), Map.entry("swingTF", 12),
++            Map.entry("swingP1", 13), Map.entry("swingP2", 14), Map.entry("swingPF", 15),
++            Map.entry("stabO1", 16), Map.entry("stabO2", 17), Map.entry("stabOF", 18),
++            Map.entry("stabT1", 19), Map.entry("stabT2", 20), Map.entry("stabTF", 21),
++            Map.entry("shoot1", 22), Map.entry("shoot2", 23), Map.entry("shootF", 27),
++            // magicians' casting motions for spells that name no action of their own
++            Map.entry("wand1", 28), Map.entry("wand2", 29),
++            // skill motions
++            Map.entry("alert3", 42), Map.entry("alert5", 44), Map.entry("shoot6", 48),
++            Map.entry("magic1", 49), Map.entry("magic2", 50),
++            Map.entry("savage", 55), Map.entry("avenger", 56),
++            Map.entry("brandish1", 63), Map.entry("brandish2", 64),
++            Map.entry("meteor", 66), Map.entry("paralyze", 67), Map.entry("blizzard", 68), Map.entry("genesis", 69),
++            Map.entry("blast", 71), Map.entry("chainlightning", 75),
++            Map.entry("handgun", 77), Map.entry("somersault", 78), Map.entry("straight", 79), Map.entry("eburster", 80),
++            Map.entry("backspin", 81), Map.entry("doubleupper", 84), Map.entry("dragonstrike", 85),
++            Map.entry("doublefire", 86), Map.entry("fake", 88), Map.entry("fireburner", 95),
++            Map.entry("coolingeffect", 96), Map.entry("fist", 97)
++    );
++
++    /** A claw throws with its own block of swings (24-26), not the sword swings at 5-7. */
++    private static final Map<String, Integer> CLAW = Map.of("swingO1", 24, "swingO2", 25, "swingO3", 26);
++
++    private V83Actions() {
++    }
++
++    /** The action number for this weapon type (130..149), or -1 if it isn't one bots may send. */
++    public static int id(String action, int weaponType) {
++        if (weaponType == 147) {
++            Integer c = CLAW.get(action);
++            if (c != null) {
++                return c;
++            }
++        }
++        return IDS.getOrDefault(action, -1);
++    }
++
++    /** Plain attacks per weapon type, as a v83 client sends them. */
++    public static String[] basicActions(int weaponType) {
++        return switch (weaponType) {
++            case 140, 141, 142 -> new String[]{"stabO1", "stabO2", "swingT1", "swingT2", "swingT3"}; // two-handed
++            case 143, 144 -> new String[]{"stabT1", "swingP1"};                                       // spear, polearm
++            case 137, 138 -> new String[]{"swingO2"};                                                 // wand, staff
++            case 145 -> new String[]{"shoot1"};                                                       // bow
++            case 146 -> new String[]{"shoot2"};                                                       // crossbow
++            case 147 -> new String[]{"swingO1", "swingO2", "swingO3"};                                // claw (24-26)
++            case 149 -> new String[]{"handgun"};                                                      // gun
++            default -> new String[]{"stabO1", "stabO2", "swingO1", "swingO2", "swingO3"};             // one-handed, knuckle
++        };
 +    }
 +}
 diff --git a/src/main/java/server/life/Monster.java b/src/main/java/server/life/Monster.java
